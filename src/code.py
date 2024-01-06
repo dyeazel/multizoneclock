@@ -101,10 +101,10 @@ class ClockLine():
         self.ClockGroup.append(self.zone_label)
 
         # PM marker. Default off.
-        self.pm_marker = Rect(max_hr_width + 1, 0, 1, 1, fill=0x000000)
+        self.pm_marker = Rect(max_hr_width, 2, 1, 1, fill=0x000000)
         self.ClockGroup.append(self.pm_marker)
         # Color for the PM marker if it is visible.
-        self.pm_marker_color = 0x0000FF
+        self.pm_marker_color = color[4]
 
         group.append(self.ClockGroup)
 
@@ -196,11 +196,12 @@ network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
 # --- Drawing setup ---
 group = displayio.Group()  # Create a Group
 bitmap = displayio.Bitmap(64, 32, 2)  # Create a bitmap object,width, height, bit depth
-color = displayio.Palette(4)  # Create a color palette
+color = displayio.Palette(5)  # Create a color palette
 color[0] = 0x000000  # black background
 color[1] = 0xFF0000  # red
-color[2] = 0xCC4000  # amber
-color[3] = 0x85FF00  # greenish
+color[2] = 0xCC0040  # amber
+color[3] = 0x8500FF  # greenish
+color[4] = 0x00FF00  # blue
 
 # Create a TileGrid using the Bitmap and Palette
 tile_grid = displayio.TileGrid(bitmap, pixel_shader=color)
@@ -265,16 +266,17 @@ for idx in range(len(clock_lines)):
 
     print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
-    clock_lines[idx].zone_label.color = 0x0000FF
+    clock_lines[idx].zone_label.color = color[4]
 
 
 line_y = clock_lines[0].clock_height + 2
 # Solid horizontal line separating the two times.
-rect = Rect(0, line_y, display.width, 1, fill=0x000055)
+separator_color = 0x005500
+rect = Rect(0, line_y, display.width, 1, fill=separator_color)
 group.append(rect)
 if aux_zones == 4:
     # Solid vertical line separating columns.
-    rect = Rect(display.width // 2 - 1, line_y, 1, display.height - line_y, fill=0x000055)
+    rect = Rect(display.width // 2 - 1, line_y, 1, display.height - line_y, fill=separator_color)
     group.append(rect)
 
 # Cyan bar to show the seconds.
@@ -318,6 +320,7 @@ def load_locations(loc):
 def get_config():
     KEY_ENDPOINT = "config_endpoint"
     KEY_FEED = "config_feed"
+    KEY_LOCAL_LABEL = 'local_label'
 
     feed_valid = False
 
@@ -342,6 +345,11 @@ def get_config():
             elif KEY_FEED in secrets:
                 feed = secrets[KEY_FEED]
                 feed_valid = True
+
+            if KEY_LOCAL_LABEL in appconfig:
+                local_label = appconfig[KEY_LOCAL_LABEL]
+            else:
+                local_label = 'LCL'
 
             if feed_valid:
                 # We found a feed.
@@ -368,7 +376,7 @@ def get_config():
             # Build a list of locations from the feed.
             feed_locations = []
             # First element is the user's location.
-            loc = {'descr': 'local', 'latitude': response['latitude'], 'longitude': response['longitude'], 'tz_abbr': 'LCL'}
+            loc = {'descr': 'local', 'latitude': response['latitude'], 'longitude': response['longitude'], 'tz_abbr': local_label}
             feed_locations.append(loc)
             # Append any locations from the value we read.
             for idx in range(len(response['locations'])):
@@ -494,7 +502,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     elif int(round(zone.utc_offset_sec, 0)) == 0:
         clock_lines[0].zone_label.text = "UTC"
     elif (clock_lines_index == 0) or (aux_zones < 4):
-        clock_lines[clock_lines_index].zone_label.color = 0x0000FF
+        clock_lines[clock_lines_index].zone_label.color = color[4]
         clock_lines[clock_lines_index].zone_label.text = zone.tz_abbr
 
     if zone.sunrise == zone.sunset:
@@ -625,7 +633,7 @@ while True:
         print("An error occured, will retry")
         next_check = time.monotonic() + 10 * 60
 
-    clock_lines[1].zone_label.color = 0x0000FF
+    clock_lines[1].zone_label.color = color[4]
 
     update_display()
 
