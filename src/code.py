@@ -9,7 +9,7 @@
 
 import json
 import time
-# import board
+import board
 # import busio
 import displayio
 import re
@@ -57,7 +57,7 @@ class ClockLine():
         self.clock_height = clock_font_height
         self.show_label = True
         
-        global group
+        global disp_grp_clock
 
         # This is a temporary label that we'll use for measuring stuff
         temp_label = Label(clock_font)
@@ -106,7 +106,7 @@ class ClockLine():
         # Color for the PM marker if it is visible.
         self.pm_marker_color = color[4]
 
-        group.append(self.ClockGroup)
+        disp_grp_clock.append(self.ClockGroup)
 
     def SetClockColor(self, color):
         self.label_hours.color = color
@@ -159,6 +159,7 @@ DEBUG = False
 # ------------------------------------------------------------------------------------
 # --    Module Level Variables
 # ------------------------------------------------------------------------------------
+next_check = 0
 next_update = 0
 next_time_update = 0
 # Start this at zero. It will be incremented before the first read.
@@ -194,7 +195,7 @@ display = hardware.display
 network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
 
 # --- Drawing setup ---
-group = displayio.Group()  # Create a Group
+disp_grp_clock = displayio.Group()  # Create a Group
 bitmap = displayio.Bitmap(64, 32, 2)  # Create a bitmap object,width, height, bit depth
 color = displayio.Palette(5)  # Create a color palette
 color[0] = 0x000000  # black background
@@ -205,8 +206,8 @@ color[4] = 0x00FF00  # blue
 
 # Create a TileGrid using the Bitmap and Palette
 tile_grid = displayio.TileGrid(bitmap, pixel_shader=color)
-group.append(tile_grid)  # Add the TileGrid to the Group
-display.show(group)
+disp_grp_clock.append(tile_grid)  # Add the TileGrid to the Group
+display.show(disp_grp_clock)
 
 aux_zones = appconfig["aux_zones"]
 
@@ -273,21 +274,21 @@ line_y = clock_lines[0].clock_height + 2
 # Solid horizontal line separating the two times.
 separator_color = 0x005500
 rect = Rect(0, line_y, display.width, 1, fill=separator_color)
-group.append(rect)
+disp_grp_clock.append(rect)
 if aux_zones == 4:
     # Solid vertical line separating columns.
     rect = Rect(display.width // 2 - 1, line_y, 1, display.height - line_y, fill=separator_color)
-    group.append(rect)
+    disp_grp_clock.append(rect)
 
 # Cyan bar to show the seconds.
 seconds_width = display.width / 12
 seconds_incr = (display.width - seconds_width) / 60
 seconds_rect = Rect(0, line_y + 1, round(seconds_width), 1, fill=0x005555)
-group.append(seconds_rect)
+disp_grp_clock.append(seconds_rect)
 
 # Red box within 5 minutes of the hour.
 warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=0x550000)
-group.append(warn_rect)
+disp_grp_clock.append(warn_rect)
 
 
 def ensure_connected():
@@ -297,6 +298,7 @@ def ensure_connected():
         set_status("net")
         try:
             network.connect(2)
+            util.log("Connected. IP Address {}".format(network.ip_address))
         except OSError as e:
             util.log(e)
 
@@ -307,6 +309,8 @@ def load_locations(loc):
     global zone_info
     global aux_zone_index
 
+    # TODO: Instead of clearing zone_info, compare with loc, then only update almanac data
+    #       if a zone has changed.
     zone_info = []
     print("found {} locations:".format(len(loc)))
     for idx in range(len(loc)):
@@ -398,10 +402,8 @@ def set_status(message):
 # zone: the ZoneInfo to display.
 # idx:  the line number where zone will be displayed.
 def update_time_zone(zone, idx):
-    if zone.next_check < time.mktime(time.localtime()):
-        # Time to refresh the zone info.
-
-        ensure_connected()
+    if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
+        # Time to refresh the zone info and we're connected.       
 
         # ------------------------------------------------------------
         # --    Time zone info from lat/long.
@@ -470,6 +472,8 @@ def update_time_zone(zone, idx):
         # network.push_to_io(appconfig["feed_log"],
         #     "zone {zone} almanac: {almanac}".format(zone=idx, almanac=s))
 
+        update_next_check()
+
 
 # Updates the display
 def update_display():
@@ -485,6 +489,62 @@ def update_display():
             else:
                 # Update the last line with the current auxilliary zone.
                 update_time(zone=zone_info[aux_zone_index], clock_lines_index = idx)
+
+
+def update_next_check():
+    global next_check
+    global next_time_update
+    global zone_info
+
+    # Get the earliest next check.
+    next_check = next_time_update
+    for idx in range(len(zone_info)):
+        if next_check == 0:
+            next_check = zone_info[idx].next_check
+        else:
+            next_check = min(next_check, zone_info[idx].next_check)
+
+    util.log("Next check at {}".format(next_check))
+    if next_check > 0:
+        util.log("Next check at {}".format(util_time.format_time(time.localtime(next_check))))
+
+
+def update_rtc():
+    global next_time_update
+    global next_check
+
+    if ensure_connected():
+        msg = "Updating clock from {time}".format(time=util_time.format_time(time.localtime()))
+        # set_status("api")
+        # network.push_to_io(appconfig["feed_log"], msg)
+        util.log(msg)
+        set_status("RTC")
+
+        # Values before sync
+        t0 = time.mktime(time.localtime())
+        m0 = time.monotonic()
+
+        network.get_local_time("Etc/UTC")
+
+        # Values after sync
+        t1 = time.mktime(time.localtime())
+        m1 = time.monotonic()
+        
+        # Time required to set the clock, in seconds.
+        lag = m1 - m0
+        # Clock drift, in seconds.
+        drift = (t1 - t0) - lag
+
+        # Check time again in an hour
+        next_time_update = time.mktime(time.localtime()) + 60 * 60
+
+        # Next update time, in time_tuple.
+        next_check = time.localtime(next_time_update)
+        # Update at about 5 minutes past the hour.
+        next_time_update = next_time_update - (next_check[4] * 60) + 5 * 60
+
+        network.push_to_io(appconfig["feed_log"], "drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
+        util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
 
 
 # Updates the time displayed
@@ -532,71 +592,43 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     if x != seconds_rect.x:
         seconds_rect.x = x
 
-# Get the locations
-# load_locations(locations)
-get_config()
 
-update_time(zone=zone_info[0], show_colon=True)  # Display whatever time is on the board
 
-for idx in range(len(clock_lines)):
-    print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
     
-print("{} zone_info".format(len(zone_info)))
-
 while True:
-    # Get the earliest next check.
-    next_check = next_time_update
-    for idx in range(len(zone_info)):
-        next_check = min(next_check, zone_info[idx].next_check)
+    if len(zone_info) == 0:
+        # Get the locations
+        get_config()
+
+        util.log("{} zone_info".format(len(zone_info)))
+
+        if len(zone_info) > 0:
+            update_time(zone=zone_info[0], show_colon=True)  # Display whatever time is on the board
+
+        for idx in range(len(clock_lines)):
+            print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
     try:
         now_s = time.mktime(time.localtime())
-        if next_check < now_s:
+        if now_s >= next_check:
+            # Update the displayed time.
             update_time(zone=zone_info[0],
                 show_colon=True
             )  # Make sure a colon is displayed while updating
 
-            ensure_connected()
-
-            if next_time_update < now_s:
-                msg = "Updating clock from {time}".format(time=util_time.format_time(time.localtime()))
-                # set_status("api")
-                # network.push_to_io(appconfig["feed_log"], msg)
-                util.log(msg)
-                set_status("RTC")
-
-                # Values before sync
-                t0 = time.mktime(time.localtime())
-                m0 = time.monotonic()
-                network.get_local_time("Etc/UTC")
-                # Values after sync
-                t1 = time.mktime(time.localtime())
-                m1 = time.monotonic()
-                # Time required to set the clock, in seconds.
-                lag = m1 - m0
-                # Clock drift, in seconds.
-                drift = (t1 - t0) - lag
-
-                # Check time again in an hour
-                next_time_update = time.mktime(time.localtime()) + 60 * 60
-
-                # Next update time, in time_tuple.
-                next_check = time.localtime(next_time_update)
-                # Update at about 5 minutes past the hour.
-                next_time_update = next_time_update - (next_check[4] * 60) + 5 * 60
-
-                network.push_to_io(appconfig["feed_log"], "drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
-                util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
-
-                # We already have this from startup, but get it every time so that location updates
-                # can be captured at least once per hour.
-                get_config()
+        if now_s >= next_time_update:
+            # Time to re-read settings has passed, and we're connected.
+            update_rtc()
+            # We already have this from startup, but get it every time so that location updates
+            # can be captured at least once per hour.
+            get_config()
+            
 
         for idx in range(len(zone_info)):
             # We can always call this. It will only do the update if needed.
             update_time_zone(zone_info[idx], idx)
 
-        if next_aux_zone_time <= time.mktime(time.localtime()):
+        if now_s >= next_aux_zone_time:
             # Time to switch to the next zone
             if len(zone_info) <= len(clock_lines):
                 # Enough clock lines to hold all of the specified timezones without rotating through.

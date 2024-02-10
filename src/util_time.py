@@ -3,13 +3,13 @@ import time
 
 
 # Adds a specified number of seconds to a time_tuple
-def add_seconds(value, seconds):
-    return time.localtime(time.mktime(value) + seconds)
+def add_seconds(time_tuple, seconds):
+    return time.localtime(time.mktime(time_tuple) + seconds)
 
 
 # Formats a time_tuple as a string.
-def format_time(value):
-    return "{year}-{month:02d}-{day:02d} {hours}:{minutes:02d}:{seconds:02d}".format(year=value[0], month=value[1], day=value[2], hours=value[3], minutes=value[4], seconds=value[5])
+def format_time(time_tuple):
+    return "{year}-{month:02d}-{day:02d} {hours}:{minutes:02d}:{seconds:02d}".format(year=time_tuple[0], month=time_tuple[1], day=time_tuple[2], hours=time_tuple[3], minutes=time_tuple[4], seconds=time_tuple[5])
 
 
 def hh_mm(time_struct, twelve_hour=True):
@@ -31,6 +31,7 @@ def hh_mm(time_struct, twelve_hour=True):
             postfix = "a"
     else:
         hour_string = "{hh:02d}".format(hh=time_struct.tm_hour)
+
     return hour_string + ":{mm:02d}".format(mm=time_struct.tm_min) + postfix
 
 

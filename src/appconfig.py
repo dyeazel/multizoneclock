@@ -8,6 +8,6 @@ appconfig = {
     'feed_log': "big-board.big-board-log",
     'aux_time_zone_s': 3,
     'aux_zones': 2, # Number of zones to show below the line: 1, 2 or 4
-    'warn_minutes': 55
+    'warn_minutes': 55,
     'local_label': 'MSN'
 }
