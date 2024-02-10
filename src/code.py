@@ -55,15 +55,13 @@ class ZoneInfo():
         self.next_check = 0
 
 class ClockLine():
-    def __init__(self, clock_font, clock_font_height, label_font, label_font_height):
+    def __init__(self, display_group, clock_font, clock_font_height, label_font, label_font_height):
         self.label_hours = Label(clock_font)
         self.label_separator = Label(clock_font)
         self.label_minutes = Label(clock_font)
         self.clock_height = clock_font_height
         self.show_label = True
         
-        global disp_grp_clock
-
         # This is a temporary label that we'll use for measuring stuff
         temp_label = Label(clock_font)
         max_hr_width = 0
@@ -81,9 +79,10 @@ class ClockLine():
         temp_label.text = ":"
         width_separator = temp_label.bounding_box[2]
 
-        self.CloockWidth = max_hr_width + width_separator + max_w
+        self.ClockWidth = max_hr_width + width_separator + max_w
         print("width: {}, {}, {}".format(max_hr_width, width_separator, max_w))
 
+        # Create a group just for our information. 
         self.ClockGroup = displayio.Group()
 
         self.label_hours.anchor_point = (1.0, 0)
@@ -101,7 +100,7 @@ class ClockLine():
 
         self.zone_label = Label(label_font)
         self.zone_label.anchor_point = (0, 1.0)
-        self.zone_label.anchored_position = (self.CloockWidth + 1, ht)
+        self.zone_label.anchored_position = (self.ClockWidth + 1, ht)
         self.zone_label.scrolling = True
         self.ClockGroup.append(self.zone_label)
 
@@ -111,7 +110,8 @@ class ClockLine():
         # Color for the PM marker if it is visible.
         self.pm_marker_color = color[4]
 
-        disp_grp_clock.append(self.ClockGroup)
+        # Add our group to the parent group.
+        display_group.append(self.ClockGroup)
 
     def SetClockColor(self, color):
         self.label_hours.color = color
@@ -158,13 +158,21 @@ class ClockLine():
 # ------------------------------------------------------------------------------------
 BLINK = True
 DEBUG = False
+
+DISPLAY_CLOCK = 0
+DISPLAY_NITELITE = 1
+DISPLAY_NET = 2
 # ------------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------------
 # --    Module Level Variables
 # ------------------------------------------------------------------------------------
-display_awake = True
-disp_grp_nitelite = displayio.Group()
+display_mode = DISPLAY_CLOCK
+disp_grp_clock = None
+disp_grp_net = None
+disp_grp_nitelite = None
+next_disp_mode = DISPLAY_CLOCK
+next_disp_mode_change = 0
 next_check = 0
 next_update = 0
 next_time_update = 0
@@ -172,6 +180,9 @@ next_time_update = 0
 aux_zone_index = 0
 next_aux_zone_time = 0
 clock_lines = []
+seconds_incr = 0
+seconds_rect = None
+warn_rect = None
 zone_info = []
 # ------------------------------------------------------------------------------------
 
@@ -185,7 +196,7 @@ except ImportError:
 
 # --- Display setup ---
 # This is used for Matrix Portal.
-hardware = MatrixPortal()
+hardware = MatrixPortal(status_neopixel=board.NEOPIXEL)
 # This is used for PyPortal.
 # hardware = PyPortal()
 
@@ -196,21 +207,13 @@ display = hardware.graphics.display
 # network = hardware.network
 # This is used for Matrix Portal.
 network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
-
 # --- Drawing setup ---
-disp_grp_clock = displayio.Group()  # Create a Group
-bitmap = displayio.Bitmap(64, 32, 2)  # Create a bitmap object,width, height, bit depth
 color = displayio.Palette(5)  # Create a color palette
 color[0] = 0x000000  # black background
 color[1] = 0xFF0000  # red
 color[2] = 0xCC0040  # amber
 color[3] = 0x8500FF  # greenish
 color[4] = 0x00FF00  # blue
-
-# Create a TileGrid using the Bitmap and Palette
-tile_grid = displayio.TileGrid(bitmap, pixel_shader=color)
-disp_grp_clock.append(tile_grid)  # Add the TileGrid to the Group
-display.show(disp_grp_clock)
 
 aux_zones = appconfig["aux_zones"]
 
@@ -237,76 +240,29 @@ print("font heights: {}, {}".format(fontHeight, font2Height))
 # Number of aux zones to show.
 print("{} aux zones".format(aux_zones))
 
-clock_lines = [ ClockLine(font, fontHeight, font2, font2Height) ]
-for idx in range(aux_zones):
-    if aux_zones == 1:
-        # Just one extra line, so use the same clock font.
-        clock_lines.append(ClockLine(font, fontHeight, font2, font2Height))
-    else:
-        clock_lines.append(ClockLine(font2, font2Height, font2, font2Height))
-
-top = 0
-for idx in range(len(clock_lines)):
-    if aux_zones == 1:
-        # For one aux zone, we just use the top and bottom halves of the display.
-        top = 8 + ((display.height // 2) + 1) * idx + appconfig["clock_y_offset"]
-
-    clock_lines[idx].ClockGroup.y = top
-    if (aux_zones == 4) and (idx > 0):
-        # Auxilliary zone
-        # Don't show the label if we have four zones.
-        clock_lines[idx].show_label = False
-        if (idx % 2) == 0:
-            # Even numbered idx that isn't the primary zone.
-            # Move to the second column.
-            clock_lines[idx].ClockGroup.x = display.width // 2 + 2
-            # Odd numbered idx.
-            # Move to the next line.
-            top += clock_lines[idx].clock_height
-    else:
-        top += clock_lines[idx].clock_height
-        if idx == 0:
-            top += 3
-
-    print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
-
-    clock_lines[idx].zone_label.color = color[4]
-
-
-line_y = clock_lines[0].clock_height + 2
-# Solid horizontal line separating the two times.
-separator_color = 0x005500
-rect = Rect(0, line_y, display.width, 1, fill=separator_color)
-disp_grp_clock.append(rect)
-if aux_zones == 4:
-    # Solid vertical line separating columns.
-    rect = Rect(display.width // 2 - 1, line_y, 1, display.height - line_y, fill=separator_color)
-    disp_grp_clock.append(rect)
-
-# Cyan bar to show the seconds.
-seconds_width = display.width / 12
-seconds_incr = (display.width - seconds_width) / 60
-seconds_rect = Rect(0, line_y + 1, round(seconds_width), 1, fill=0x005555)
-disp_grp_clock.append(seconds_rect)
-
-# Red box within 5 minutes of the hour.
-warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=0x550000)
-disp_grp_clock.append(warn_rect)
-display.root_group = disp_grp_clock
-
 
 def button_dn_short():
     util.log("button_dn short")
 
 
 def button_up_short():
-    global display_awake
+    global display_mode
 
-    display_awake = not display_awake
-    if display_awake:
+    # Increment display mode
+    display_mode += 1
+    if display_mode > DISPLAY_NET:
+        # Handle rollover
+        display_mode = DISPLAY_CLOCK
+
+    if display_mode == DISPLAY_CLOCK:
         display.root_group = disp_grp_clock
-    else:
+    elif display_mode == DISPLAY_NITELITE:
         display.root_group = disp_grp_nitelite
+    elif display_mode == DISPLAY_NET:
+        init_disp_net()
+        display.root_group = disp_grp_net
+    else:
+        display.root_group = disp_grp_clock
 
 
 def ensure_connected():
@@ -323,11 +279,121 @@ def ensure_connected():
     return network.is_connected
 
 
-def init_nitelite():
+def init_disp_clock():
+    global aux_zones
+    global clock_lines
+    global color
+    global display
+    global disp_grp_clock
+    global seconds_incr
+    global seconds_rect
+    global warn_rect
+
+    if disp_grp_clock == None:
+        disp_grp_clock = displayio.Group() 
+
+        bitmap = displayio.Bitmap(display.width, display.height, 2)  # Create a bitmap object,width, height, bit depth
+        
+        # Create a TileGrid using the Bitmap and Palette
+        tile_grid = displayio.TileGrid(bitmap, pixel_shader=color)
+        disp_grp_clock.append(tile_grid)  # Add the TileGrid to the Group
+        display.root_group = disp_grp_clock
+
+        clock_lines = [ ClockLine(disp_grp_clock, font, fontHeight, font2, font2Height) ]
+        for idx in range(aux_zones):
+            if aux_zones == 1:
+                # Just one extra line, so use the same clock font.
+                clock_lines.append(ClockLine(disp_grp_clock, font, fontHeight, font2, font2Height))
+            else:
+                clock_lines.append(ClockLine(disp_grp_clock, font2, font2Height, font2, font2Height))
+
+        top = 0
+        for idx in range(len(clock_lines)):
+            if aux_zones == 1:
+                # For one aux zone, we just use the top and bottom halves of the display.
+                top = 8 + ((display.height // 2) + 1) * idx + appconfig["clock_y_offset"]
+
+            clock_lines[idx].ClockGroup.y = top
+            if (aux_zones == 4) and (idx > 0):
+                # Auxilliary zone
+                # Don't show the label if we have four zones.
+                clock_lines[idx].show_label = False
+                if (idx % 2) == 0:
+                    # Even numbered idx that isn't the primary zone.
+                    # Move to the second column.
+                    clock_lines[idx].ClockGroup.x = display.width // 2 + 2
+                    # Odd numbered idx.
+                    # Move to the next line.
+                    top += clock_lines[idx].clock_height
+            else:
+                top += clock_lines[idx].clock_height
+                if idx == 0:
+                    top += 3
+
+            print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
+
+            clock_lines[idx].zone_label.color = color[4]
+
+        line_y = clock_lines[0].clock_height + 2
+        # Solid horizontal line separating the two times.
+        separator_color = 0x005500
+        rect = Rect(0, line_y, display.width, 1, fill=separator_color)
+        disp_grp_clock.append(rect)
+        if aux_zones == 4:
+            # Solid vertical line separating columns.
+            rect = Rect(display.width // 2 - 1, line_y, 1, display.height - line_y, fill=separator_color)
+            disp_grp_clock.append(rect)
+
+        # Cyan bar to show the seconds.
+        seconds_width = display.width / 12
+        seconds_incr = (display.width - seconds_width) / 60
+        seconds_rect = Rect(0, line_y + 1, round(seconds_width), 1, fill=0x005555)
+        disp_grp_clock.append(seconds_rect)
+
+        # Red box within 5 minutes of the hour.
+        warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=0x550000)
+        disp_grp_clock.append(warn_rect)
+
+
+ip_label = None
+def init_disp_net():
+    global disp_grp_net
+    global ip_label
+
+    if disp_grp_net == None:
+        disp_grp_net = displayio.Group() 
+
+        zone_label = Label(font2)
+        zone_label.anchor_point = (0, 0)
+        zone_label.anchored_position = (0, 0)
+        # self.zone_label.scrolling = True
+        disp_grp_net.append(zone_label)
+        
+        zone_label.color = 0xFF0000
+        zone_label.text = "Addr"
+
+        ip_label = Label(font2)
+        ip_label.anchor_point = (0, 0)
+        ip_label.anchored_position = (0, 15)
+        # self.zone_label.scrolling = True
+        disp_grp_net.append(ip_label)
+
+        
+        ip_label.color = 0x00FF00
+        ip_label.text = "0.0.0.0"
+
+    if ensure_connected():
+        ip_label.text = network.ip_address
+
+
+def init_disp_nitelite():
     global disp_grp_nitelite
 
-    rect = Rect(display.width - 2, 0, 2, 2, fill=0x001100)
-    disp_grp_nitelite.append(rect)
+    if disp_grp_nitelite == None:
+        disp_grp_nitelite = displayio.Group() 
+
+        rect = Rect(display.width - 2, 0, 2, 2, fill=0x00FF00)
+        disp_grp_nitelite.append(rect)
 
 
 def load_locations(loc):
@@ -623,9 +689,10 @@ inputs = {
     "dn": util_button.Input("dn", board.BUTTON_DOWN, button_dn_short, None)
 }
 
-init_nitelite()
+init_disp_clock()
+init_disp_net()
+init_disp_nitelite()
 
-    
 while True:
     if len(zone_info) == 0:
         # Get the locations
