@@ -27,7 +27,12 @@ from adafruit_matrixportal.matrixportal import MatrixPortal
 import adafruit_requests as requests
 import util_network
 import util
+import util_button
 import util_time
+
+# Our settings files
+from appconfig import appconfig
+from locations import locations
 
 # ------------------------------------------------------------------------------------
 # --    Classes
@@ -146,7 +151,6 @@ class ClockLine():
         self.label_separator.text = colon
         self.label_minutes.text = "{minutes:02d}".format(minutes=minutes)
 
-
 # ------------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------------
@@ -159,6 +163,8 @@ DEBUG = False
 # ------------------------------------------------------------------------------------
 # --    Module Level Variables
 # ------------------------------------------------------------------------------------
+display_awake = True
+disp_grp_nitelite = displayio.Group()
 next_check = 0
 next_update = 0
 next_time_update = 0
@@ -169,9 +175,6 @@ clock_lines = []
 zone_info = []
 # ------------------------------------------------------------------------------------
 
-from appconfig import appconfig
-
-from locations import locations
 
 # Get wifi details and more from a secrets.py file
 try:
@@ -186,7 +189,7 @@ hardware = MatrixPortal()
 # This is used for PyPortal.
 # hardware = PyPortal()
 
-display = hardware.display
+display = hardware.graphics.display
 
 # --- Network setup ---
 # This is used for PyPortal and MagTag.
@@ -289,6 +292,21 @@ disp_grp_clock.append(seconds_rect)
 # Red box within 5 minutes of the hour.
 warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=0x550000)
 disp_grp_clock.append(warn_rect)
+display.root_group = disp_grp_clock
+
+
+def button_dn_short():
+    util.log("button_dn short")
+
+
+def button_up_short():
+    global display_awake
+
+    display_awake = not display_awake
+    if display_awake:
+        display.root_group = disp_grp_clock
+    else:
+        display.root_group = disp_grp_nitelite
 
 
 def ensure_connected():
@@ -303,6 +321,13 @@ def ensure_connected():
             util.log(e)
 
     return network.is_connected
+
+
+def init_nitelite():
+    global disp_grp_nitelite
+
+    rect = Rect(display.width - 2, 0, 2, 2, fill=0x001100)
+    disp_grp_nitelite.append(rect)
 
 
 def load_locations(loc):
@@ -593,6 +618,12 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         seconds_rect.x = x
 
 
+inputs = {
+    "up": util_button.Input("up", board.BUTTON_UP, button_up_short, None),
+    "dn": util_button.Input("dn", board.BUTTON_DOWN, button_dn_short, None)
+}
+
+init_nitelite()
 
     
 while True:
@@ -608,66 +639,69 @@ while True:
         for idx in range(len(clock_lines)):
             print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
-    try:
+    util_button.check_buttons(inputs)
+
+    if len(zone_info) > 0:
         now_s = time.mktime(time.localtime())
-        if now_s >= next_check:
-            # Update the displayed time.
-            update_time(zone=zone_info[0],
-                show_colon=True
-            )  # Make sure a colon is displayed while updating
+        try:
+            if now_s >= next_check:
+                # Update the displayed time.
+                update_time(zone=zone_info[0],
+                    show_colon=True
+                )  # Make sure a colon is displayed while updating
 
-        if now_s >= next_time_update:
-            # Time to re-read settings has passed, and we're connected.
-            update_rtc()
-            # We already have this from startup, but get it every time so that location updates
-            # can be captured at least once per hour.
-            get_config()
-            
+            if now_s >= next_time_update:
+                # Time to re-read settings has passed, and we're connected.
+                update_rtc()
+                # We already have this from startup, but get it every time so that location updates
+                # can be captured at least once per hour.
+                get_config()
+                
 
-        for idx in range(len(zone_info)):
-            # We can always call this. It will only do the update if needed.
-            update_time_zone(zone_info[idx], idx)
+            for idx in range(len(zone_info)):
+                # We can always call this. It will only do the update if needed.
+                update_time_zone(zone_info[idx], idx)
 
-        if now_s >= next_aux_zone_time:
-            # Time to switch to the next zone
-            if len(zone_info) <= len(clock_lines):
-                # Enough clock lines to hold all of the specified timezones without rotating through.
-                # Set to -1 so everyone knows this.
-                aux_zone_index = -1
-            else:
-                aux_zone_index += 1
-                if aux_zone_index >= len(zone_info):
-                    # Rollover
-                    aux_zone_index = min(aux_zones, len(zone_info)) - 1
-            
-            # Set this after we update the timezone info, because the update is expensive
-            next_aux_zone_time = time.mktime(time.localtime()) + appconfig["aux_time_zone_s"]
+            if now_s >= next_aux_zone_time:
+                # Time to switch to the next zone
+                if len(zone_info) <= len(clock_lines):
+                    # Enough clock lines to hold all of the specified timezones without rotating through.
+                    # Set to -1 so everyone knows this.
+                    aux_zone_index = -1
+                else:
+                    aux_zone_index += 1
+                    if aux_zone_index >= len(zone_info):
+                        # Rollover
+                        aux_zone_index = min(aux_zones, len(zone_info)) - 1
+                
+                # Set this after we update the timezone info, because the update is expensive
+                next_aux_zone_time = time.mktime(time.localtime()) + appconfig["aux_time_zone_s"]
 
-            hardware.scroll_text(0.05)
+                hardware.scroll_text(0.05)
 
-    except BrokenPipeError as e:
-        print("BrokenPipeError")
-        print(e)
-        clock_lines[0].zone_label.text = "bpe"
+        except BrokenPipeError as e:
+            print("BrokenPipeError")
+            print(e)
+            clock_lines[0].zone_label.text = "bpe"
 
-    except ConnectionError as e:
-        print("ConnectionError")
-        print(e)
-        clock_lines[0].zone_label.text = "c.e"
+        except ConnectionError as e:
+            print("ConnectionError")
+            print(e)
+            clock_lines[0].zone_label.text = "c.e"
 
-    except OSError as e:
-        print("OSError")
-        print(e)
-        clock_lines[0].zone_label.text = "ose"
+        except OSError as e:
+            print("OSError")
+            print(e)
+            clock_lines[0].zone_label.text = "ose"
 
-    except RuntimeError as e:
-        print(e)
-        print("An error occured, will retry")
-        next_check = time.monotonic() + 10 * 60
+        except RuntimeError as e:
+            print(e)
+            print("An error occured, will retry")
+            next_check = time.monotonic() + 10 * 60
 
-    clock_lines[1].zone_label.color = color[4]
+        clock_lines[1].zone_label.color = color[4]
 
-    update_display()
+        update_display()
 
     # Short nap to save power
     time.sleep(0.1)
