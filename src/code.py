@@ -12,7 +12,7 @@ import time
 import board
 # import busio
 import displayio
-import re
+import gc
 import terminalio
 from adafruit_display_shapes.rect import Rect
 from adafruit_display_text.label import Label
@@ -45,6 +45,15 @@ class ModeChange():
         self.set_seconds(seconds)
 
 
+    def invalidate(self):
+        print("ModeChange invalidated")
+        self.mode = -1
+
+
+    def isvalid(self):
+        return self.mode != -1
+    
+
     def passed(self):
         return time.mktime(time.localtime()) > self.utc_seconds
     
@@ -73,6 +82,7 @@ class ZoneInfo():
         self.dst_start = 0
         self.dst_end = 0
         self.next_check = 0
+
 
 class ClockLine():
     def __init__(self, display_group, clock_font, clock_font_height, label_font, label_font_height):
@@ -188,14 +198,15 @@ DISPLAY_NET = 2
 # --    Module Level Variables
 # ------------------------------------------------------------------------------------
 display_mode = DISPLAY_CLOCK
+display_mode_preferred = DISPLAY_CLOCK
 disp_grp_clock = None
 disp_grp_net = None
 disp_grp_nitelite = None
-next_disp_mode = DISPLAY_CLOCK
-next_disp_mode_change = 0
 next_check = 0
 next_update = 0
 next_time_update = 0
+nite_lite_on = time.localtime()
+nite_lite_off = time.localtime()
 # Start this at zero. It will be incremented before the first read.
 aux_zone_index = 0
 next_aux_zone_time = 0
@@ -272,15 +283,18 @@ def button_up_short():
     global mode_change_temp
     
     if mode_change_temp == None:
-        mode_change_temp = ModeChange(display_mode, 5)
+        # Timer to return to the preferred mode after the new mode is shown.
+        mode_change_temp = ModeChange(display_mode_preferred, 5)
     else:
-        # Keep the previous mode and just update the  time.
+        # Set the mode and update the time.
+        mode_change_temp.mode = display_mode_preferred
         mode_change_temp.set_seconds(5)
 
-    if (mode_change != None) and (mode_change_temp.utc_seconds > mode_change.utc_seconds):
-        # Temporary change would be after the regular change.
+    if (mode_change != None) and (mode_change.utc_seconds > time.mktime(time.localtime())) and (mode_change_temp.utc_seconds > mode_change.utc_seconds):
+        # The regular change is in the future and the temporary change would 
+        # be after the regular change.
         # Delete the temporary change to avoid complicated logic.
-        mode_change_temp = None
+        mode_change_temp.invalidate()
 
     # Increment display mode
     set_mode(display_mode + 1)
@@ -293,27 +307,30 @@ def set_mode(new_mode):
     global display_mode
     global mode_change_temp
 
-    display_mode = new_mode
     if display_mode > DISPLAY_NET:
         # Handle rollover
         display_mode = DISPLAY_CLOCK
 
-    if display_mode == DISPLAY_CLOCK:
-        display.root_group = disp_grp_clock
-    elif display_mode == DISPLAY_NITELITE:
-        display.root_group = disp_grp_nitelite
-    elif display_mode == DISPLAY_NET:
-        init_disp_net()
-        display.root_group = disp_grp_net
-    else:
-        display_mode = DISPLAY_CLOCK
-        display.root_group = disp_grp_clock
+    if new_mode != display_mode:
+        # mode has changed.
+        display_mode = new_mode
+        # Change the display.
+        if display_mode == DISPLAY_CLOCK:
+            display.root_group = disp_grp_clock
+        elif display_mode == DISPLAY_NITELITE:
+            display.root_group = disp_grp_nitelite
+        elif display_mode == DISPLAY_NET:
+            init_disp_net()
+            display.root_group = disp_grp_net
+        else:
+            display_mode = DISPLAY_CLOCK
+            display.root_group = disp_grp_clock
 
-    if (mode_change_temp != None) and (mode_change != None) and (mode_change.mode == mode_change_temp.mode):
-        # No need for the temporary change.
-        mode_change_temp = None
-    elif display_mode == DISPLAY_CLOCK:            
-        mode_change_temp = None
+        if (mode_change_temp != None) and (mode_change_temp.mode == display_mode):
+            # No need for the temporary change.
+            mode_change_temp.invalidate()
+        elif display_mode == display_mode_preferred:            
+            mode_change_temp.invalidate()
 
 
 def ensure_connected():
@@ -533,16 +550,49 @@ def get_config():
             load_locations(locations)
 
 
-def parse_time(value, sunrise_s, sunset_s):
+def get_mode_change():
+    global mode_change
+    global nite_lite_on
+    global nite_lite_off
+
+    now_s = time.mktime(time.localtime())
+    nite_lite_on_s = time.mktime(nite_lite_on)
+    nite_lite_off_s = time.mktime(nite_lite_off)
+    
+    if nite_lite_on_s < now_s:
+        if nite_lite_off_s < now_s:
+            s = now_s
+            mode = -1
+        else:
+            s = nite_lite_off_s
+            mode = DISPLAY_CLOCK
+    else:
+        if nite_lite_off_s < nite_lite_on_s:
+            s = nite_lite_off_s
+            mode = DISPLAY_CLOCK
+        else:
+            s = nite_lite_on_s 
+            mode = DISPLAY_NITELITE
+
+    if (mode_change == None):
+        mode_change = ModeChange(mode, s)
+    else:
+        mode_change.mode = mode
+        mode_change.utc_seconds = s
+
+    print("Will change to {} at {}".format(mode, util_time.format_time(time.localtime(s))))
+
+
+def parse_time(value, zone):
     result = util_time.add_seconds(time.localtime(), -60)
     time_s = (-1, 0, 0)
 
     if value == None:
         time_s = util_time.parse_time('')
     elif value == 'sunrise':
-        result = sunrise_s
+        result = time.localtime(zone.sunrise)
     elif value == 'sunset':
-        result = sunset_s
+        result = time.localtime(zone.sunset)
     else:
         time_s = util_time.parse_time(value)
         
@@ -553,8 +603,11 @@ def parse_time(value, sunrise_s, sunset_s):
         tgt = (now[0], now[1], now[2], 
                time_s[0], time_s[1], time_s[2], 
                -1, -1, -1)
+        # Adjust to UTC.
+        tgt = util_time.add_seconds(tgt, -zone.utc_offset_sec)
+
         if (time.mktime(now) < time.mktime(tgt)):
-            # Specified time has not already passed for today, so add a day.
+            # Specified time has not already passed for today.
             result = tgt
         else:
             # Add a day
@@ -578,10 +631,19 @@ def set_status(message):
 def update_time_zone(zone, idx):
     KEY_NITELITE_ON = 'nite_lite_on'
     KEY_NITELITE_OFF = 'nite_lite_off'
+    KEY_NITELITE_TEST = 'nite_lite_test'
 
+    global mode_change
+    global nite_lite_on
+    global nite_lite_off
+    
     if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
         # Time to refresh the zone info and we're connected.       
 
+        print(gc.mem_free())
+        gc.collect()
+        print(gc.mem_free())
+        
         # ------------------------------------------------------------
         # --    Time zone info from lat/long.
         # ------------------------------------------------------------
@@ -653,18 +715,25 @@ def update_time_zone(zone, idx):
 
         if idx == 0:
             if KEY_NITELITE_ON in appconfig:
-                nite_lite_on = parse_time(appconfig[KEY_NITELITE_ON], zone.sunrise, zone.sunset)
+                nite_lite_on = parse_time(appconfig[KEY_NITELITE_ON], zone)
             else:
-                nite_lite_on = parse_time('', zone.sunrise, zone.sunset)
+                nite_lite_on = parse_time('', zone)
 
             if KEY_NITELITE_OFF in appconfig:
-                nite_lite_off = parse_time(appconfig[KEY_NITELITE_OFF], zone.sunrise, zone.sunset)
+                nite_lite_off = parse_time(appconfig[KEY_NITELITE_OFF], zone)
             else:
-                nite_lite_off = parse_time('', zone.sunrise, zone.sunset)
+                nite_lite_off = parse_time('', zone)
 
-            util.log("nitelite on at {}".format(nite_lite_on))
-            util.log("nitelite off at {}".format(nite_lite_off))
+            if (KEY_NITELITE_OFF in appconfig) and appconfig[KEY_NITELITE_TEST]:
+                # Turn nite lite on in a bit to give time for loading.
+                nite_lite_on = util_time.add_seconds(time.localtime(), 50)
+                # Turn off 10 seconds later.
+                nite_lite_off = util_time.add_seconds(nite_lite_on, 10)
 
+            util.log("nitelite on at {}".format(util_time.format_time(nite_lite_on)))
+            util.log("nitelite off at {}".format(util_time.format_time(nite_lite_off)))
+
+            get_mode_change()
 
 
 # Updates the display
@@ -806,17 +875,18 @@ while True:
         for idx in range(len(clock_lines)):
             print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
-    if (mode_change_temp != None) and mode_change_temp.passed():
+    if (mode_change_temp != None) and mode_change_temp.isvalid() and mode_change_temp.passed():
         # Change the mode.
         set_mode(mode_change_temp.mode)
         # Remote the temporary mode.
-        mode_change_temp = None
-    elif (mode_change != None) and mode_change.passed():
+        mode_change_temp.invalidate()
+    elif (mode_change != None) and mode_change.isvalid() and mode_change.passed():
         # Change the mode.
         set_mode(mode_change.mode)
-        # Remote the temporary mode.
-        mode_change = None
-        # TODO: Get the next mode change
+        # Preferred mode after any buttons are pressed.
+        display_mode_preferred = mode_change.mode
+        # Get the next mode change.
+        get_mode_change()
 
     util_button.check_buttons(inputs)
 
