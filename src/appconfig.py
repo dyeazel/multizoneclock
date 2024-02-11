@@ -9,5 +9,7 @@ appconfig = {
     'aux_time_zone_s': 3,
     'aux_zones': 2, # Number of zones to show below the line: 1, 2 or 4
     'warn_minutes': 55,
-    'local_label': 'MSN'
+    'local_label': 'MSN',
+    'nite_lite_on': '10:07:00', # time of day (H:mm:ss), sunrise, sunset
+    'nite_lite_off': '10:07:10' # time of day (H:mm:ss), sunrise, sunset
 }

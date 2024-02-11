@@ -35,8 +35,22 @@ def hh_mm(time_struct, twelve_hour=True):
     return hour_string + ":{mm:02d}".format(mm=time_struct.tm_min) + postfix
 
 
-# Converts an ISO formatted date/time string like 2023-02-17T14:35:27 to a time in seconds.
+# Converts a formatted time string like 14:35:27 to a time in seconds.
 def parse_time(value):
+    result = 0  
+
+    m = re.search("(\d*):(\d*):(\d*)", value)
+    if m:
+        result = (
+            int(m.group(1)), int(m.group(2)), int(m.group(3)),
+        )
+    else:
+        result = (-1, 0, 0)
+
+    return result
+
+# Converts an ISO formatted date/time string like 2023-02-17T14:35:27 to a time in seconds.
+def parse_datetime(value):
     result = 0
 
     m = re.search("(\d*)-(\d*)-(\d*)T(\d*):(\d*):(\d*)", value)

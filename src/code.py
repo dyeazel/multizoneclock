@@ -504,7 +504,7 @@ def get_config():
                 response = network.get_io_feed(feed)
                 print("response in {sec}".format(sec=time.monotonic() - start_time))
 
-                last_update = util_time.parse_time(response["updated_at"])
+                last_update = util_time.parse_datetime(response["updated_at"])
                 now_utc_s = time.mktime(time.localtime())
                 age_days = (now_utc_s - last_update) / 60 / 60 / 24
                 if (age_days > 5):
@@ -534,6 +534,39 @@ def get_config():
             load_locations(locations)
 
 
+def parse_time(value, sunrise_s, sunset_s):
+    result = util_time.add_seconds(time.localtime(), -60)
+    time_s = (-1, 0, 0)
+
+    if value == None:
+        time_s = util_time.parse_time('')
+    elif value == 'sunrise':
+        result = sunrise_s
+    elif value == 'sunset':
+        result = sunset_s
+    else:
+        time_s = util_time.parse_time(value)
+        
+    if time_s[0] >= 0:
+        # Should only come from an absolute time value.
+        now = time.localtime()
+        # Target time is today's date with the time specified.
+        tgt = (now[0], now[1], now[2], 
+               time_s[0], time_s[1], time_s[2], 
+               -1, -1, -1)
+        if (time.mktime(now) < time.mktime(tgt)):
+            # Specified time has not already passed for today, so add a day.
+            result = tgt
+        else:
+            # Add a day
+            result = util_time.add_seconds(tgt, 60 * 60 * 24)
+
+
+    print("parse_time {} -> {}".format(value, result))
+
+    return result
+
+
 # Shows a short status message in red in the time zone name area.
 def set_status(message):
     clock_lines[0].zone_label.color = 0xFF0000
@@ -544,6 +577,9 @@ def set_status(message):
 # zone: the ZoneInfo to display.
 # idx:  the line number where zone will be displayed.
 def update_time_zone(zone, idx):
+    KEY_NITELITE_ON = 'nite_lite_on'
+    KEY_NITELITE_OFF = 'nite_lite_off'
+
     if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
         # Time to refresh the zone info and we're connected.       
 
@@ -565,8 +601,8 @@ def update_time_zone(zone, idx):
         zone.utc_offset_sec = int(response["currentUtcOffset"]["seconds"])
         zone.tz_name = response["timeZone"]
         # Get the DST start and end in UTC, in seconds.
-        zone.dst_start = util_time.parse_time(response["dstInterval"]["dstStart"])
-        zone.dst_end = util_time.parse_time(response["dstInterval"]["dstEnd"])
+        zone.dst_start = util_time.parse_datetime(response["dstInterval"]["dstStart"])
+        zone.dst_end = util_time.parse_datetime(response["dstInterval"]["dstEnd"])
         # ------------------------------------------------------------
 
         # Calls can take a little. Update the display between.
@@ -584,8 +620,8 @@ def update_time_zone(zone, idx):
         # Parse the JSON response into a dictionary.
         zone.almanac = json.loads(response)["results"]
         # Get the sunrise and sunset in UTC, in seconds.
-        zone.sunrise = util_time.parse_time(zone.almanac["sunrise"])
-        zone.sunset = util_time.parse_time(zone.almanac["sunset"])
+        zone.sunrise = util_time.parse_datetime(zone.almanac["sunrise"])
+        zone.sunset = util_time.parse_datetime(zone.almanac["sunset"])
         # ------------------------------------------------------------
 
         # Calls can take a little. Update the display between.
@@ -615,6 +651,21 @@ def update_time_zone(zone, idx):
         #     "zone {zone} almanac: {almanac}".format(zone=idx, almanac=s))
 
         update_next_check()
+
+        if idx == 0:
+            if KEY_NITELITE_ON in appconfig:
+                nite_lite_on = parse_time(appconfig[KEY_NITELITE_ON], zone.sunrise, zone.sunset)
+            else:
+                nite_lite_on = parse_time('', zone.sunrise, zone.sunset)
+
+            if KEY_NITELITE_OFF in appconfig:
+                nite_lite_off = parse_time(appconfig[KEY_NITELITE_OFF], zone.sunrise, zone.sunset)
+            else:
+                nite_lite_off = parse_time('', zone.sunrise, zone.sunset)
+
+            util.log("nitelite on at {}".format(nite_lite_on))
+            util.log("nitelite off at {}".format(nite_lite_off))
+
 
 
 # Updates the display
@@ -761,6 +812,12 @@ while True:
         set_mode(mode_change_temp.mode)
         # Remote the temporary mode.
         mode_change_temp = None
+    elif (mode_change != None) and mode_change.passed():
+        # Change the mode.
+        set_mode(mode_change.mode)
+        # Remote the temporary mode.
+        mode_change = None
+        # TODO: Get the next mode change
 
     util_button.check_buttons(inputs)
 
