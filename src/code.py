@@ -38,6 +38,26 @@ from locations import locations
 # --    Classes
 # ------------------------------------------------------------------------------------
 
+class ModeChange():
+    def __init__(self, mode, seconds) -> None:
+        self.mode = mode
+        self.utc_seconds = 0
+        self.set_seconds(seconds)
+
+
+    def passed(self):
+        return time.mktime(time.localtime()) > self.utc_seconds
+    
+    
+    def set_seconds(self, seconds):
+        if seconds > 60 * 60:
+            # Absolute time
+            self.utc_seconds = seconds
+        else:
+            # Relative to current time
+            self.utc_seconds = time.mktime(time.localtime()) + seconds
+
+
 class ZoneInfo():
     def __init__(self, config):
         self.utc_offset_sec = 0
@@ -184,6 +204,8 @@ seconds_incr = 0
 seconds_rect = None
 warn_rect = None
 zone_info = []
+mode_change = None
+mode_change_temp = None
 # ------------------------------------------------------------------------------------
 
 
@@ -247,9 +269,31 @@ def button_dn_short():
 
 def button_up_short():
     global display_mode
+    global mode_change_temp
+    
+    if mode_change_temp == None:
+        mode_change_temp = ModeChange(display_mode, 5)
+    else:
+        # Keep the previous mode and just update the  time.
+        mode_change_temp.set_seconds(5)
+
+    if (mode_change != None) and (mode_change_temp.utc_seconds > mode_change.utc_seconds):
+        # Temporary change would be after the regular change.
+        # Delete the temporary change to avoid complicated logic.
+        mode_change_temp = None
 
     # Increment display mode
-    display_mode += 1
+    set_mode(display_mode + 1)
+
+    if mode_change_temp != None:
+        util.log("Change mode to {} at {}".format(mode_change_temp.mode, util_time.format_time(time.localtime())))
+        
+
+def set_mode(new_mode):
+    global display_mode
+    global mode_change_temp
+
+    display_mode = new_mode
     if display_mode > DISPLAY_NET:
         # Handle rollover
         display_mode = DISPLAY_CLOCK
@@ -262,7 +306,14 @@ def button_up_short():
         init_disp_net()
         display.root_group = disp_grp_net
     else:
+        display_mode = DISPLAY_CLOCK
         display.root_group = disp_grp_clock
+
+    if (mode_change_temp != None) and (mode_change != None) and (mode_change.mode == mode_change_temp.mode):
+        # No need for the temporary change.
+        mode_change_temp = None
+    elif display_mode == DISPLAY_CLOCK:            
+        mode_change_temp = None
 
 
 def ensure_connected():
@@ -690,7 +741,6 @@ inputs = {
 }
 
 init_disp_clock()
-init_disp_net()
 init_disp_nitelite()
 
 while True:
@@ -705,6 +755,12 @@ while True:
 
         for idx in range(len(clock_lines)):
             print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
+
+    if (mode_change_temp != None) and mode_change_temp.passed():
+        # Change the mode.
+        set_mode(mode_change_temp.mode)
+        # Remote the temporary mode.
+        mode_change_temp = None
 
     util_button.check_buttons(inputs)
 
