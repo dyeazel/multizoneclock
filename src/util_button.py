@@ -41,7 +41,7 @@ class Input():
             print("keydown {}".format(self.id))
             
             # Green LED for short press.
-            led[0] = (0, 255, 0)
+            # led[0] = (0, 255, 0)
         elif (time.monotonic() - self.last_press_time) >= LONG_PRESS_S:
             # Previously pressed, currently pressed and passed the threshold for long press. 
 
@@ -50,8 +50,8 @@ class Input():
                 self.state = STATE_LONG_PRESS      
 
             # Change to blue.
-            if led[0][0] == 0:
-                led[0] = (0, 0, 255)
+            # if led[0][0] == 0:
+            #     led[0] = (0, 0, 255)
 
             # Capture the time when it was pressed.
             self.last_press_time = time.monotonic()
@@ -68,7 +68,7 @@ class Input():
                 self.state = STATE_SHORT_PRESS
 
             # Turn the LED off
-            led[0] = LED_OFF
+            # led[0] = LED_OFF
 
             self.key_pressed_previous = False
             # NOTE: Leave last_press_time as-is for debounce.
@@ -133,31 +133,14 @@ def __emit_key(inputs, key, state):
             
             print("{}: {} press for -> {}".format(key, state, value))
 
-            result = __emit_value(value)            
+            result = value()
         else:
             print("invalid key {}".format(key))
-            led[0] = (50, 0, 0)
+            # led[0] = (50, 0, 0)
             time.sleep(0.5)
             # Need to set this to True so that the caller clears any button states.
             result = True
 
-    return result
-
-
-def __emit_value(value):
-    result = False
-
-    if value != '':
-        # Non-empty value, so we have a value to output.
-        result = True
-
-        if OUTPUT_HID:
-            if isinstance(value, str):  # If it's a string...
-                keyboard_layout.write(value)  # ...Print the string
-            else:  # If it's not a string...
-                keyboard.press(value)  # "Press"...
-                keyboard.release_all()  # ..."Release"!
-    
     return result
 
 
