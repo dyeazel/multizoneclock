@@ -125,7 +125,7 @@ class ClockLine():
         self.ClockGroup.append(self.zone_label)
 
         # PM marker. Default off.
-        self.pm_marker = Rect(max_hr_width, 2, 1, 1, fill=0x000000)
+        self.pm_marker = Rect(max_hr_width, 2, 1, 1, fill=util.fix_color(0x000000))
         self.ClockGroup.append(self.pm_marker)
         # Color for the PM marker if it is visible.
         self.pm_marker_color = color[4]
@@ -140,7 +140,7 @@ class ClockLine():
         self.pm_marker_color = color
 
     def SetTime(self, now, show_colon):
-        self.pm_marker.fill = 0x000000
+        self.pm_marker.fill = util.fix_color(0x000000)
 
         hours = now[3]
         if appconfig["show_am_pm"]:
@@ -231,11 +231,11 @@ display = hardware.graphics.display
 network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
 # --- Drawing setup ---
 color = displayio.Palette(5)  # Create a color palette
-color[0] = 0x000000  # black background
-color[1] = 0xFF0000  # red
-color[2] = 0xCC0040  # amber
-color[3] = 0x8500FF  # greenish
-color[4] = 0x00FF00  # blue
+color[0] = util.fix_color(0x000000)  # black background
+color[1] = util.fix_color(0xFF0000)  # red
+color[2] = util.fix_color(0xCC4000)  # amber
+color[3] = util.fix_color(0x85FF00)  # greenish
+color[4] = util.fix_color(0x0000FF)  # blue
 
 aux_zones = appconfig["aux_zones"]
 
@@ -387,7 +387,7 @@ def init_disp_clock():
 
         line_y = clock_lines[0].clock_height + 2
         # Solid horizontal line separating the two times.
-        separator_color = 0x005500
+        separator_color = util.fix_color(0x000055)
         rect = Rect(0, line_y, display.width, 1, fill=separator_color)
         disp_grp_clock.append(rect)
         if aux_zones == 4:
@@ -398,11 +398,11 @@ def init_disp_clock():
         # Cyan bar to show the seconds.
         seconds_width = display.width / 12
         seconds_incr = (display.width - seconds_width) / 60
-        seconds_rect = Rect(0, line_y + 1, round(seconds_width), 1, fill=0x005555)
+        seconds_rect = Rect(0, line_y + 1, round(seconds_width), 1, fill=util.fix_color(0x005555))
         disp_grp_clock.append(seconds_rect)
 
         # Red box within 5 minutes of the hour.
-        warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=0x550000)
+        warn_rect = Rect(display.width, line_y - 1, 25, 3, fill=util.fix_color(0x550000))
         disp_grp_clock.append(warn_rect)
 
 
@@ -420,7 +420,7 @@ def init_disp_net():
         # self.zone_label.scrolling = True
         disp_grp_net.append(zone_label)
         
-        zone_label.color = 0xFF0000
+        zone_label.color = util.fix_color(0xFF0000)
         zone_label.text = "Addr"
 
         ip_label = Label(font2)
@@ -429,8 +429,7 @@ def init_disp_net():
         # self.zone_label.scrolling = True
         disp_grp_net.append(ip_label)
 
-        
-        ip_label.color = 0x00FF00
+        ip_label.color = util.fix_color(0x0000FF)
         ip_label.text = "0.0.0.0"
 
     if ensure_connected():
@@ -443,7 +442,7 @@ def init_disp_nitelite():
     if disp_grp_nitelite == None:
         disp_grp_nitelite = displayio.Group() 
 
-        rect = Rect(display.width - 2, 0, 2, 2, fill=0x00FF00)
+        rect = Rect(display.width - 2, 0, 2, 2, fill=util.fix_color(0x0000FF))
         disp_grp_nitelite.append(rect)
 
 
@@ -569,7 +568,7 @@ def parse_time(value, sunrise_s, sunset_s):
 
 # Shows a short status message in red in the time zone name area.
 def set_status(message):
-    clock_lines[0].zone_label.color = 0xFF0000
+    clock_lines[0].zone_label.color = util.fix_color(0xFF0000)
     clock_lines[0].zone_label.text = message
 
 
