@@ -46,7 +46,6 @@ class ModeChange():
 
 
     def invalidate(self):
-        print("ModeChange invalidated")
         self.mode = -1
 
 
@@ -590,8 +589,10 @@ def parse_time(value, zone):
     if value == None:
         time_s = util_time.parse_time('')
     elif value == 'sunrise':
+        # zone.sunrise is in UTC
         result = time.localtime(zone.sunrise)
     elif value == 'sunset':
+        # zone.sunset is in UTC 
         result = time.localtime(zone.sunset)
     else:
         time_s = util_time.parse_time(value)
@@ -604,15 +605,14 @@ def parse_time(value, zone):
                time_s[0], time_s[1], time_s[2], 
                -1, -1, -1)
         # Adjust to UTC.
-        tgt = util_time.add_seconds(tgt, -zone.utc_offset_sec)
+        result = util_time.add_seconds(tgt, -zone.utc_offset_sec)
 
-        if (time.mktime(now) < time.mktime(tgt)):
-            # Specified time has not already passed for today.
-            result = tgt
-        else:
-            # Add a day
-            result = util_time.add_seconds(tgt, 60 * 60 * 24)
-
+    if (time.mktime(time.localtime()) > time.mktime(result)):
+        # result has passed, so add a day
+        # sunrise/sunset are grabbed for the current calendar day, so they
+        # can be before localtime. Adding a day isn't exactly correct, but
+        # that will be corrected the first time we get almanac data after midnight.
+        result = util_time.add_seconds(result, 60 * 60 * 24)
 
     print("parse_time {} -> {}".format(value, result))
 

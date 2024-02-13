@@ -13,5 +13,5 @@ appconfig = {
     'local_label': 'MSN',
     'nite_lite_test': False,
     'nite_lite_on': '23:00:00', # time of day (H:mm:ss), sunrise, sunset
-    'nite_lite_off': 'sunset' # time of day (H:mm:ss), sunrise, sunset
+    'nite_lite_off': 'sunrise' # time of day (H:mm:ss), sunrise, sunset
 }
