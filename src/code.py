@@ -627,6 +627,12 @@ def set_status(message):
     clock_lines[0].zone_label.text = message
 
 
+def gc_collect():
+    old_mem = gc.mem_free()
+    gc.collect()
+    print("memory {} b -> {} b".format(old_mem, gc.mem_free()))
+    
+
 # Updates the UTC offset, DST start and end, and sunrise/sunset for a location.
 # zone: the ZoneInfo to display.
 # idx:  the line number where zone will be displayed.
@@ -641,10 +647,6 @@ def update_time_zone(zone, idx):
     
     if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
         # Time to refresh the zone info and we're connected.       
-
-        old_mem = gc.mem_free()
-        gc.collect()
-        print("memory {} b -> {} b".format(old_mem, gc.mem_free()))
         
         # ------------------------------------------------------------
         # --    Time zone info from lat/long.
@@ -655,6 +657,9 @@ def update_time_zone(zone, idx):
         #     "getting timezone {zone} info".format(zone=zone.tz_abbr))
         # Get the time zone data
         set_status("TZ{idx}".format(idx=idx))
+
+        gc_collect()
+
         start_time = time.monotonic()
         response = network.fetch_data("https://www.timeapi.io/api/timezone/coordinate?latitude={lat}&longitude={lng}".format(lat=zone.latitude, lng=zone.longitude))
         print("response in {sec}".format(sec=time.monotonic() - start_time))
@@ -785,7 +790,7 @@ def update_rtc():
             # Error occurred previously.
             # Write it to the log.
             set_status("api")
-            network.push_to_io(appconfig["feed_log"], "{}".format(last_error))
+            network.push_to_io(appconfig["feed_log"], "Error on {}\n{}".format(appconfig["device_name"], last_error))
             # Clear so we don't write it again.
             last_error = None
 
@@ -949,9 +954,9 @@ while True:
             print(e)
             clock_lines[0].zone_label.text = "c.e"
 
-        except Exception as ex:
+        except MemoryError as ex:
             # Save the error so it is written the next time we're connected.
-            last_error = traceback.format_exception(ex)
+            last_error = "{} b available\n{}".format(gc.mem_free(), traceback.format_exception(ex))
 
             print(last_error)
             print("An error occured, will retry")
