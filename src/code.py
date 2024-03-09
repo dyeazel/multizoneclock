@@ -14,6 +14,7 @@ import board
 import displayio
 import gc
 import terminalio
+import traceback
 from adafruit_display_shapes.rect import Rect
 from adafruit_display_text.label import Label
 from adafruit_bitmap_font import bitmap_font
@@ -216,6 +217,7 @@ warn_rect = None
 zone_info = []
 mode_change = None
 mode_change_temp = None
+last_error = None
 # ------------------------------------------------------------------------------------
 
 
@@ -640,9 +642,9 @@ def update_time_zone(zone, idx):
     if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
         # Time to refresh the zone info and we're connected.       
 
-        print(gc.mem_free())
+        old_mem = gc.mem_free()
         gc.collect()
-        print(gc.mem_free())
+        print("memory {} b -> {} b".format(old_mem, gc.mem_free()))
         
         # ------------------------------------------------------------
         # --    Time zone info from lat/long.
@@ -776,8 +778,17 @@ def update_rtc():
 
     if ensure_connected():
         msg = "Updating clock from {time}".format(time=util_time.format_time(time.localtime()))
-        # set_status("api")
-        # network.push_to_io(appconfig["feed_log"], msg)
+
+        global last_error
+
+        if last_error != None:
+            # Error occurred previously.
+            # Write it to the log.
+            set_status("api")
+            network.push_to_io(appconfig["feed_log"], "{}".format(last_error))
+            # Clear so we don't write it again.
+            last_error = None
+
         util.log(msg)
         set_status("RTC")
 
@@ -938,15 +949,14 @@ while True:
             print(e)
             clock_lines[0].zone_label.text = "c.e"
 
-        except OSError as e:
-            print("OSError")
-            print(e)
-            clock_lines[0].zone_label.text = "ose"
+        except Exception as ex:
+            # Save the error so it is written the next time we're connected.
+            last_error = traceback.format_exception(ex)
 
-        except RuntimeError as e:
-            print(e)
+            print(last_error)
             print("An error occured, will retry")
             next_check = time.monotonic() + 10 * 60
+            clock_lines[0].zone_label.text = "err"
 
         clock_lines[1].zone_label.color = color[4]
 
