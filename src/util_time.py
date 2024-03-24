@@ -65,3 +65,24 @@ def parse_datetime(value):
 
     return result
 
+
+def parse_datetime2(date, value):
+    result = 0
+
+    m1 = re.search("(\d*)-(\d*)-(\d*)", date)
+    m2 = re.search("(\d+):(\d+):(\d+)\s(\S+)", value)
+
+    if m1 and m2:
+        hour = int(m2.group(1))
+        if m2.group(4) == "PM":
+            hour += 12
+
+        t = (
+            int(m1.group(1)), int(m1.group(2)), int(m1.group(3)),
+            hour, int(m2.group(2)), int(m2.group(3)),
+            -1, -1, -1,
+        )
+
+        result = time.mktime(t)
+
+    return result    

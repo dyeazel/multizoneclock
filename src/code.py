@@ -77,8 +77,8 @@ class ZoneInfo():
         self.tz_abbr = config["tz_abbr"]
         self.latitude = config["latitude"]
         self.longitude = config["longitude"]
-        self.sunrise = 0
-        self.sunset = 0
+        self.sunrise_utc_s = 0
+        self.sunset_utc_s = 0
         self.dst_start = 0
         self.dst_end = 0
         self.next_check = 0
@@ -110,7 +110,7 @@ class ClockLine():
         width_separator = temp_label.bounding_box[2]
 
         self.ClockWidth = max_hr_width + width_separator + max_w
-        print("width: {}, {}, {}".format(max_hr_width, width_separator, max_w))
+        # print("width: {}, {}, {}".format(max_hr_width, width_separator, max_w))
 
         # Create a group just for our information. 
         self.ClockGroup = displayio.Group()
@@ -202,9 +202,9 @@ display_mode_preferred = DISPLAY_CLOCK
 disp_grp_clock = None
 disp_grp_net = None
 disp_grp_nitelite = None
-next_check = 0
-next_update = 0
-next_time_update = 0
+next_zone_refresh = 0
+next_disp_update = 0
+next_rtc_update = 0
 nite_lite_on = time.localtime()
 nite_lite_off = time.localtime()
 # Start this at zero. It will be incremented before the first read.
@@ -218,6 +218,7 @@ zone_info = []
 mode_change = None
 mode_change_temp = None
 last_error = None
+last_config_read = 0
 # ------------------------------------------------------------------------------------
 
 
@@ -343,7 +344,11 @@ def ensure_connected():
             network.connect(2)
             util.log("Connected. IP Address {}".format(network.ip_address))
         except OSError as e:
-            util.log(e)
+            print("OSError in ensure_connected")
+            print(e)
+        except RuntimeError as e:
+            print("RuntimeError in ensure_connected")
+            print(e)
 
     return network.is_connected
 
@@ -399,7 +404,7 @@ def init_disp_clock():
                 if idx == 0:
                     top += 3
 
-            print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
+            # print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
             clock_lines[idx].zone_label.color = color[4]
 
@@ -471,10 +476,22 @@ def load_locations(loc):
     # TODO: Instead of clearing zone_info, compare with loc, then only update almanac data
     #       if a zone has changed.
     zone_info = []
+    zones = []
     print("found {} locations:".format(len(loc)))
     for idx in range(len(loc)):
         print(loc[idx])
-        zone_info.append(ZoneInfo(loc[idx]))
+
+        if idx < len(zone_info):
+            zone = zone_info[idx]
+            # See if it's the same zone.
+            # We don't want to do anything if it's the same zone so we don't overwrite
+            # the last checked.
+            if (zone.latitude != loc[idx].latitude) or (zone.longitude != loc[idx].longitude):
+                # Lat or long is different, so set to a new zone.
+                zone_info[idx] = ZoneInfo(loc[idx])
+        else:
+            # New zone.
+            zone_info.append(ZoneInfo(loc[idx]))
 
     # Start with either the last clock line or last zone.   
     aux_zone_index = min(len(clock_lines), len(zone_info)) - 1
@@ -487,6 +504,9 @@ def get_config():
 
     feed_valid = False
 
+    global last_config_read
+
+    # Only read the config if it's been a minute since the last read and we're connected.
     if ensure_connected():
         print("getting config")
         set_status("cfg")
@@ -516,6 +536,8 @@ def get_config():
 
             if feed_valid:
                 # We found a feed.
+
+                print("getting feed {}".format(feed)) 
 
                 # Get the feed.
                 response = network.get_io_feed(feed)
@@ -549,6 +571,8 @@ def get_config():
         else:
             # Use locations.py
             load_locations(locations)
+
+    last_config_read = time.monotonic()
 
 
 def get_mode_change():
@@ -591,16 +615,16 @@ def parse_time(value, zone):
     if value == None:
         time_s = util_time.parse_time('')
     elif value == 'sunrise':
-        # zone.sunrise is in UTC
-        result = time.localtime(zone.sunrise)
+        # zone.sunrise_utc_s is in UTC
+        result = time.localtime(zone.sunrise_utc_s)
     elif value == 'sunset':
-        # zone.sunset is in UTC 
-        result = time.localtime(zone.sunset)
+        # zone.sunset_utc_s is in UTC 
+        result = time.localtime(zone.sunset_utc_s)
     else:
         time_s = util_time.parse_time(value)
         
     if time_s[0] >= 0:
-        # Should only come from an absolute time value.
+        # Should only come from an absolute time value that is local time.
         now = time.localtime()
         # Target time is today's date with the time specified.
         tgt = (now[0], now[1], now[2], 
@@ -644,8 +668,10 @@ def update_time_zone(zone, idx):
     global mode_change
     global nite_lite_on
     global nite_lite_off
+
+    success = False
     
-    if (time.mktime(time.localtime()) >= zone.next_check) and ensure_connected():
+    if (time.monotonic() >= zone.next_check) and ensure_connected():
         # Time to refresh the zone info and we're connected.       
         
         # ------------------------------------------------------------
@@ -658,23 +684,43 @@ def update_time_zone(zone, idx):
         # Get the time zone data
         set_status("TZ{idx}".format(idx=idx))
 
+        # Wait 10 minutes to check again.
+        # This will be overridden below if we read everything OK.
+        zone.next_check = time.monotonic() + 60 * 10
+
         gc_collect()
 
+        addr = ""
         start_time = time.monotonic()
-        response = network.fetch_data("https://www.timeapi.io/api/timezone/coordinate?latitude={lat}&longitude={lng}".format(lat=zone.latitude, lng=zone.longitude))
-        print("response in {sec}".format(sec=time.monotonic() - start_time))
+        try:
+            addr = "https://www.timeapi.io/api/timezone/coordinate?latitude={lat}&longitude={lng}".format(lat=zone.latitude, lng=zone.longitude)
+            response = network.fetch_data(addr)
+            print("timeapi response in {sec}".format(sec=time.monotonic() - start_time))
+            success = True
+        except MemoryError as ex:
+            # Wait a few seconds for things to settle?
+            zone.next_check = time.monotonic() + 5
+            print("zone {} error calling {}".format(idx, addr))
+            print(ex)
+            gc_collect()
+            success = False
+        except Exception as ex:
+            print("zone {} error updating".format(idx))
+            print(ex)
+            success = False
         
-        # Parse the JSON response into a dictionary.
-        response = json.loads(response)
-        zone.utc_offset_sec = int(response["currentUtcOffset"]["seconds"])
-        zone.tz_name = response["timeZone"]
-        # Get the DST start and end in UTC, in seconds.
-        zone.dst_start = util_time.parse_datetime(response["dstInterval"]["dstStart"])
-        zone.dst_end = util_time.parse_datetime(response["dstInterval"]["dstEnd"])
-        # ------------------------------------------------------------
+        if success:
+            # Parse the JSON response into a dictionary.
+            response = json.loads(response)
+            zone.utc_offset_sec = int(response["currentUtcOffset"]["seconds"])
+            zone.tz_name = response["timeZone"]
+            # Get the DST start and end in UTC, in seconds.
+            zone.dst_start = util_time.parse_datetime(response["dstInterval"]["dstStart"])
+            zone.dst_end = util_time.parse_datetime(response["dstInterval"]["dstEnd"])
+            # ------------------------------------------------------------
 
-        # Calls can take a little. Update the display between.
-        update_display()
+            # Calls can take a little. Update the display between.
+            update_display()
 
         # ------------------------------------------------------------
         # Get the almanac (sunrise/sunset) info.
@@ -682,74 +728,137 @@ def update_time_zone(zone, idx):
         util.log("getting almanac {zone} info".format(zone=idx))
         # Get the almanac (sunrise/sunset) data
         set_status("ss{idx}".format(idx=idx))
-        start_time = time.monotonic()
-        response = network.fetch_data("https://api.sunrise-sunset.org/json?formatted=0&lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude))
-        print("response in {sec}".format(sec=time.monotonic() - start_time))
+        
+        success = get_almanac2(zone)
+
+        if success:
+            # Calls can take a little. Update the display between.
+            update_display()
+
+            # Check again a minute after sunset and DST changes to get the
+            # sunrise/sunset for the next day and new DST values.
+            # NOTES
+            #   1) sunrise doesn't appear to update until after sunset has passed.
+            #   2) we don't use dst_start and dst_end to change the UTC offset. They're
+            #       just used to determine when to call the API again. So if DST ends,
+            #       we'll call the API a minute after and it will return the new UTC offset.
+            zone.next_check = min(zone.sunset_utc_s, zone.dst_start, zone.dst_end) + 60
+            # In case something weird happens, make sure we don't update too soon.
+            if zone.next_check < now_s:
+                # Update in one hour.
+                zone.next_check = now_s + 60 * 60 * 1
+
+            # s = "({sunrise}, {sunset}), ({dst_start}, {dst_end}) => {nextcheck}".format(
+            #     sunrise=util_time.format_time(time.localtime(zone.sunrise_utc_s)),
+            #     sunset=util_time.format_time(time.localtime(zone.sunset_utc_s)),
+            #     dst_start=util_time.format_time(time.localtime(zone.dst_start)),
+            #     dst_end=util_time.format_time(time.localtime(zone.dst_end)),
+            #     nextcheck=util_time.format_time(time.localtime(zone.next_check)))
+            # util.log(s)
+                
+            # set_status("api")
+            # network.push_to_io(appconfig["feed_log"],
+            #     "zone {zone} almanac: {almanac}".format(zone=idx, almanac=s))
+
+            update_next_check()
+
+            if idx == 0:
+                if KEY_NITELITE_ON in appconfig:
+                    nite_lite_on = parse_time(appconfig[KEY_NITELITE_ON], zone)
+                else:
+                    nite_lite_on = parse_time('', zone)
+
+                if KEY_NITELITE_OFF in appconfig:
+                    nite_lite_off = parse_time(appconfig[KEY_NITELITE_OFF], zone)
+                else:
+                    nite_lite_off = parse_time('', zone)
+
+                if (KEY_NITELITE_OFF in appconfig) and appconfig[KEY_NITELITE_TEST]:
+                    # Turn nite lite on in a bit to give time for loading.
+                    nite_lite_on = util_time.add_seconds(time.localtime(), 50)
+                    # Turn off 10 seconds later.
+                    nite_lite_off = util_time.add_seconds(nite_lite_on, 10)
+
+                util.log("nitelite on at {}".format(util_time.format_time(nite_lite_on)))
+                util.log("nitelite off at {}".format(util_time.format_time(nite_lite_off)))
+
+                get_mode_change()
+
+
+def get_almanac(zone):
+    success = False
+
+    start_time = time.monotonic()
+    try:
+        addr = "https://api.sunrise-sunset.org/json?formatted=0&lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude)
+        print("fetching {}}".format(addr))
+
+        response = network.fetch_data(addr)
+
+        success = True
+    except Exception as ex:
+        success = False
+
+        print(ex)
+
+    print("response in {sec}".format(sec=time.monotonic() - start_time))
+
+    if success:
         # Parse the JSON response into a dictionary.
         zone.almanac = json.loads(response)["results"]
         # Get the sunrise and sunset in UTC, in seconds.
-        zone.sunrise = util_time.parse_datetime(zone.almanac["sunrise"])
-        zone.sunset = util_time.parse_datetime(zone.almanac["sunset"])
+        zone.sunrise_utc_s = util_time.parse_datetime(zone.almanac["sunrise"])
+        zone.sunset_utc_s = util_time.parse_datetime(zone.almanac["sunset"])
+
+        print("{} {}".format(zone.sunrise_utc_s, zone.sunset_utc_s))
         # ------------------------------------------------------------
 
-        # Calls can take a little. Update the display between.
-        update_display()
+    return success
 
-        # Check again a minute after sunset and DST changes to get the
-        # sunrise/sunset for the next day and new DST values.
-        # NOTES
-        #   1) sunrise doesn't appear to update until after sunset has passed.
-        #   2) we don't use dst_start and dst_end to change the UTC offset. They're
-        #       just used to determine when to call the API again. So if DST ends,
-        #       we'll call the API a minute after and it will return the new UTC offset.
-        zone.next_check = min(zone.sunset, zone.dst_start, zone.dst_end) + 60
-        # In case something weird happens, make sure we don't update too soon.
-        if zone.next_check < now_s:
-            zone.next_check = now_s + 60 * 60 * 1
 
-        s = "({sunrise}, {sunset}), ({dst_start}, {dst_end}) => {nextcheck}".format(
-            sunrise=util_time.format_time(time.localtime(zone.sunrise)),
-            sunset=util_time.format_time(time.localtime(zone.sunset)),
-            dst_start=util_time.format_time(time.localtime(zone.dst_start)),
-            dst_end=util_time.format_time(time.localtime(zone.dst_end)),
-            nextcheck=util_time.format_time(time.localtime(zone.next_check)))
-        util.log(s)
-        # set_status("api")
-        # network.push_to_io(appconfig["feed_log"],
-        #     "zone {zone} almanac: {almanac}".format(zone=idx, almanac=s))
+def get_almanac2(zone):
+    success = False
+    almanac = ""
+    addr = ""
 
-        update_next_check()
+    start_time = time.monotonic()
+    try:
+        addr = "https://api.sunrisesunset.io/json?lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude)
+        response = network.fetch_data(addr)
+        # Parse the JSON response into a dictionary.
+        almanac = json.loads(response)["results"]
 
-        if idx == 0:
-            if KEY_NITELITE_ON in appconfig:
-                nite_lite_on = parse_time(appconfig[KEY_NITELITE_ON], zone)
-            else:
-                nite_lite_on = parse_time('', zone)
+        success = True
+    except Exception as ex:
+        print("error fetching {}".format(addr))
+        print(ex)
 
-            if KEY_NITELITE_OFF in appconfig:
-                nite_lite_off = parse_time(appconfig[KEY_NITELITE_OFF], zone)
-            else:
-                nite_lite_off = parse_time('', zone)
+        success = False
 
-            if (KEY_NITELITE_OFF in appconfig) and appconfig[KEY_NITELITE_TEST]:
-                # Turn nite lite on in a bit to give time for loading.
-                nite_lite_on = util_time.add_seconds(time.localtime(), 50)
-                # Turn off 10 seconds later.
-                nite_lite_off = util_time.add_seconds(nite_lite_on, 10)
+    print("get_almanac2 response in {sec}".format(sec=time.monotonic() - start_time))
 
-            util.log("nitelite on at {}".format(util_time.format_time(nite_lite_on)))
-            util.log("nitelite off at {}".format(util_time.format_time(nite_lite_off)))
+    if success:
+        if zone.utc_offset_sec == 0:
+            zone.utc_offset_sec = int(almanac["utc_offset"]) * 60
 
-            get_mode_change()
+        # Get the sunrise and sunset, in seconds. Convert to UTC
+        zone.sunrise_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunrise"]) - zone.utc_offset_sec
+        zone.sunset_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunset"]) - zone.utc_offset_sec
+
+        print(response)
+        print("{} {} {} {}".format(almanac["sunrise"], almanac["sunset"], util_time.format_time(time.localtime(zone.sunrise_utc_s)), util_time.format_time(time.localtime(zone.sunset_utc_s))))
+        # ------------------------------------------------------------
+
+    return success
 
 
 # Updates the display
 def update_display():
-    global next_update
+    global next_disp_update
 
-    if next_update < time.monotonic():
+    if next_disp_update < time.monotonic():
         # Only update the display once per second.
-        next_update = time.monotonic() + 1
+        next_disp_update = time.monotonic() + 1
 
         for idx in range(min(len(clock_lines), len(zone_info))):
             if (aux_zone_index == -1) or (idx < aux_zones):
@@ -760,26 +869,25 @@ def update_display():
 
 
 def update_next_check():
-    global next_check
-    global next_time_update
+    global next_zone_refresh
+    global next_rtc_update
     global zone_info
 
     # Get the earliest next check.
-    next_check = next_time_update
+    next_zone_refresh = next_rtc_update
     for idx in range(len(zone_info)):
-        if next_check == 0:
-            next_check = zone_info[idx].next_check
+        if next_zone_refresh == 0:
+            next_zone_refresh = zone_info[idx].next_check
         else:
-            next_check = min(next_check, zone_info[idx].next_check)
+            next_zone_refresh = min(next_zone_refresh, zone_info[idx].next_check)
 
-    util.log("Next check at {}".format(next_check))
-    if next_check > 0:
-        util.log("Next check at {}".format(util_time.format_time(time.localtime(next_check))))
+    util.log("Next check at {}".format(next_zone_refresh))
+    if next_zone_refresh > 0:
+        util.log("Next check at {}".format(util_time.format_time(time.localtime(next_zone_refresh))))
 
 
 def update_rtc():
-    global next_time_update
-    global next_check
+    global next_rtc_update
 
     if ensure_connected():
         msg = "Updating clock from {time}".format(time=util_time.format_time(time.localtime()))
@@ -790,6 +898,9 @@ def update_rtc():
             # Error occurred previously.
             # Write it to the log.
             set_status("api")
+            # Network operations take a bit of memory.
+            gc_collect()
+
             network.push_to_io(appconfig["feed_log"], "Error on {}\n{}".format(appconfig["device_name"], last_error))
             # Clear so we don't write it again.
             last_error = None
@@ -813,15 +924,15 @@ def update_rtc():
         drift = (t1 - t0) - lag
 
         # Check time again in an hour
-        next_time_update = time.mktime(time.localtime()) + 60 * 60
+        next_rtc_update = time.mktime(time.localtime()) + 60 * 60
 
         # Next update time, in time_tuple.
-        next_check = time.localtime(next_time_update)
+        next_tuple = time.localtime(next_rtc_update)
         # Update at about 5 minutes past the hour.
-        next_time_update = next_time_update - (next_check[4] * 60) + 5 * 60
+        next_rtc_update = next_rtc_update - (next_tuple[4] * 60) + 5 * 60
 
-        network.push_to_io(appconfig["feed_log"], "drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
-        util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_time_update))))
+        network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
+        util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
 
 
 # Updates the time displayed
@@ -842,10 +953,10 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         clock_lines[clock_lines_index].zone_label.color = color[4]
         clock_lines[clock_lines_index].zone_label.text = zone.tz_abbr
 
-    if zone.sunrise == zone.sunset:
+    if zone.sunrise_utc_s == zone.sunset_utc_s:
         # No almanac informat yet. Show in red.
         clock_lines[clock_lines_index].SetClockColor(color[2])
-    elif (zone.sunrise < now_utc_s) and (now_utc_s < zone.sunset):
+    elif (zone.sunrise_utc_s < now_utc_s) and (now_utc_s < zone.sunset_utc_s):
         # sunrise/sunset stored in UTC
         # daylight = green
         clock_lines[clock_lines_index].SetClockColor(color[3])
@@ -883,13 +994,13 @@ while True:
         # Get the locations
         get_config()
 
-        util.log("{} zone_info".format(len(zone_info)))
+        # util.log("{} zone_info".format(len(zone_info)))
 
         if len(zone_info) > 0:
             update_time(zone=zone_info[0], show_colon=True)  # Display whatever time is on the board
 
-        for idx in range(len(clock_lines)):
-            print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
+        # for idx in range(len(clock_lines)):
+        #     print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
 
     if (mode_change_temp != None) and mode_change_temp.isvalid() and mode_change_temp.passed():
         # Change the mode.
@@ -909,20 +1020,19 @@ while True:
     if len(zone_info) > 0:
         now_s = time.mktime(time.localtime())
         try:
-            if now_s >= next_check:
+            if now_s >= next_disp_update:
                 # Update the displayed time.
                 update_time(zone=zone_info[0],
                     show_colon=True
                 )  # Make sure a colon is displayed while updating
 
-            if now_s >= next_time_update:
+            if now_s >= next_rtc_update:
                 # Time to re-read settings has passed, and we're connected.
                 update_rtc()
                 # We already have this from startup, but get it every time so that location updates
                 # can be captured at least once per hour.
                 get_config()
                 
-
             for idx in range(len(zone_info)):
                 # We can always call this. It will only do the update if needed.
                 update_time_zone(zone_info[idx], idx)
@@ -954,7 +1064,7 @@ while True:
             print(e)
             clock_lines[0].zone_label.text = "c.e"
 
-        except MemoryError as ex:
+        except Exception as ex:
             # Save the error so it is written the next time we're connected.
             last_error = "{} b available\n{}".format(gc.mem_free(), traceback.format_exception(ex))
 
