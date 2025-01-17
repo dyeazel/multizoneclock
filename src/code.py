@@ -738,10 +738,11 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     now_utc_s = time.mktime(time.localtime())
 
     # Current time in zone, in seconds.
-
-    # print("{} + {} = {}".format(now_utc_s, zone['utcOffsetS'], now_utc_s + zone['utcOffsetS']))
-
     now_s = now_utc_s + zone['utcOffsetS']
+    if now_s < 0:
+        print("{} + {} = {}".format(now_utc_s, zone['utcOffsetS'], now_utc_s + zone['utcOffsetS']))
+        now_s = 0
+
     # Current time in zone, in time_tuple.
     now = time.localtime(now_s)
 
@@ -795,6 +796,7 @@ inputs = {
 
 init_disp_clock()
 init_disp_nitelite()
+update_rtc()
 
 while True:
     if len(zone_info) == 0:
@@ -841,8 +843,8 @@ while True:
                 get_config()
 
             if now_s >= next_zone_refresh_utc_s:
-                # We already have this from startup, but get it every time so that location updates
-                # can be captured at least once per hour.
+                # This is the earliest of sunrise, sunset, DST begin and DST end. 
+                # Re-read the config, so we'll any updated sunrise/sunset/DST info.
                 get_config()
                 
             if now_s >= next_aux_zone_time:
