@@ -186,7 +186,7 @@ class ClockLine():
 # ------------------------------------------------------------------------------------
 # --    Constants
 # ------------------------------------------------------------------------------------
-BLINK = True
+BLINK = False
 DEBUG = False
 
 DISPLAY_CLOCK = 0
@@ -236,6 +236,8 @@ hardware = MatrixPortal(status_neopixel=board.NEOPIXEL)
 # hardware = PyPortal()
 
 display = hardware.graphics.display
+
+# uart = busio.UART(board.TX, board.RX, baudrate=9600)
 
 # --- Network setup ---
 # This is used for PyPortal and MagTag.
@@ -513,6 +515,7 @@ def get_config():
         start_time = time.monotonic()
 
         if KEY_ENDPOINT in secrets:
+            print("getting {}".format(secrets[KEY_ENDPOINT]))
             # Call the config endpoint
             response = network.fetch_data(secrets[KEY_ENDPOINT])
             # Parse the JSON response into a dictionary.
@@ -714,9 +717,10 @@ def update_time_zone(zone, idx):
             response = json.loads(response)
             zone.utc_offset_sec = int(response["currentUtcOffset"]["seconds"])
             zone.tz_name = response["timeZone"]
-            # Get the DST start and end in UTC, in seconds.
-            zone.dst_start = util_time.parse_datetime(response["dstInterval"]["dstStart"])
-            zone.dst_end = util_time.parse_datetime(response["dstInterval"]["dstEnd"])
+            if response["hasDayLightSaving"]:
+                # Get the DST start and end in UTC, in seconds.
+                zone.dst_start = util_time.parse_datetime(response["dstInterval"]["dstStart"])
+                zone.dst_end = util_time.parse_datetime(response["dstInterval"]["dstEnd"])
             # ------------------------------------------------------------
 
             # Calls can take a little. Update the display between.
@@ -791,7 +795,7 @@ def get_almanac(zone):
     start_time = time.monotonic()
     try:
         addr = "https://api.sunrise-sunset.org/json?formatted=0&lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude)
-        print("fetching {}}".format(addr))
+        print("fetching {}".format(addr))
 
         response = network.fetch_data(addr)
 
@@ -821,33 +825,34 @@ def get_almanac2(zone):
     almanac = ""
     addr = ""
 
-    start_time = time.monotonic()
-    try:
-        addr = "https://api.sunrisesunset.io/json?lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude)
-        response = network.fetch_data(addr)
-        # Parse the JSON response into a dictionary.
-        almanac = json.loads(response)["results"]
+    if ensure_connected():
+        start_time = time.monotonic()
+        try:
+            addr = "https://api.sunrisesunset.io/json?lat={lat}&lng={lng}".format(lat=zone.latitude, lng=zone.longitude)
+            response = network.fetch_data(addr)
+            # Parse the JSON response into a dictionary.
+            almanac = json.loads(response)["results"]
 
-        success = True
-    except Exception as ex:
-        print("error fetching {}".format(addr))
-        print(ex)
+            success = True
+        except Exception as ex:
+            print("error fetching {}".format(addr))
+            print(ex)
 
-        success = False
+            success = False
 
-    print("get_almanac2 response in {sec}".format(sec=time.monotonic() - start_time))
+        print("get_almanac2 response in {sec}".format(sec=time.monotonic() - start_time))
 
-    if success:
-        if zone.utc_offset_sec == 0:
-            zone.utc_offset_sec = int(almanac["utc_offset"]) * 60
+        if success:
+            if zone.utc_offset_sec == 0:
+                zone.utc_offset_sec = int(almanac["utc_offset"]) * 60
 
-        # Get the sunrise and sunset, in seconds. Convert to UTC
-        zone.sunrise_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunrise"]) - zone.utc_offset_sec
-        zone.sunset_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunset"]) - zone.utc_offset_sec
+            # Get the sunrise and sunset, in seconds. Convert to UTC
+            zone.sunrise_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunrise"]) - zone.utc_offset_sec
+            zone.sunset_utc_s = util_time.parse_datetime2(almanac["date"], almanac["sunset"]) - zone.utc_offset_sec
 
-        print(response)
-        print("{} {} {} {}".format(almanac["sunrise"], almanac["sunset"], util_time.format_time(time.localtime(zone.sunrise_utc_s)), util_time.format_time(time.localtime(zone.sunset_utc_s))))
-        # ------------------------------------------------------------
+            print(response)
+            print("{} {} {} {}".format(almanac["sunrise"], almanac["sunset"], util_time.format_time(time.localtime(zone.sunrise_utc_s)), util_time.format_time(time.localtime(zone.sunset_utc_s))))
+            # ------------------------------------------------------------
 
     return success
 
@@ -931,7 +936,7 @@ def update_rtc():
         # Update at about 5 minutes past the hour.
         next_rtc_update = next_rtc_update - (next_tuple[4] * 60) + 5 * 60
 
-        network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
+        # network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
         util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
 
 
@@ -948,6 +953,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         # Should only get this before the RTC has been set.
         clock_lines[0].zone_label.text = "???"
     elif int(round(zone.utc_offset_sec, 0)) == 0:
+        print("zone {} has no offset".format(clock_lines_index))
         clock_lines[0].zone_label.text = "UTC"
     elif (clock_lines_index == 0) or (aux_zones < 4):
         clock_lines[clock_lines_index].zone_label.color = color[4]
