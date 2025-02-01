@@ -1,6 +1,11 @@
 import re
 import time
 
+# quick reference
+# time_tuple: array of time elements [year, month, day, hour, min, second]
+# time.localtime(t): converts a time in seconds to a time.struct_time
+# time.monotonic(): high resolution time that can be used for calculating time intervals.
+#                   Cannot be converted to time_tuple or struct_time
 
 # Adds a specified number of seconds to a time_tuple
 def add_seconds(time_tuple, seconds):
@@ -12,10 +17,8 @@ def format_time(time_tuple):
     return "{year}-{month:02d}-{day:02d} {hours}:{minutes:02d}:{seconds:02d}".format(year=time_tuple[0], month=time_tuple[1], day=time_tuple[2], hours=time_tuple[3], minutes=time_tuple[4], seconds=time_tuple[5])
 
 
+# Converts a time.struct_time to 12/24 hour time string.
 def hh_mm(time_struct, twelve_hour=True):
-    """Given a time.struct_time, return a string as H:MM or HH:MM, either
-    12- or 24-hour style depending on twelve_hour flag.
-    """
     postfix = ""
     if twelve_hour:
         if time_struct.tm_hour > 12:
@@ -66,6 +69,7 @@ def parse_datetime(value):
     return result
 
 
+# Converts a formatted date/time string like 2023-02-17 2:35:27 PM to a time in seconds.
 def parse_datetime2(date, value):
     result = 0
 
