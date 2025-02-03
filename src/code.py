@@ -222,6 +222,7 @@ mode_change = None
 mode_change_temp = None
 last_error = None
 config_read = False
+last_gc_utc_s = 0
 # ------------------------------------------------------------------------------------
 
 
@@ -511,6 +512,7 @@ def get_config():
 
     global next_config_read_utc_s
     global zone_info
+    global config_read
 
     # Only read the config if it's been a minute since the last read and we're connected.
     if ensure_connected():
@@ -527,10 +529,9 @@ def get_config():
             print("getting {}".format(secrets[KEY_ENDPOINT]))
 
             try:
-                gc_collect()
                 # Call the config endpoint
                 response = network.fetch_data(secrets[KEY_ENDPOINT])
-
+                gc_collect()
 
                 print("got response")
                 # print(response)
@@ -696,8 +697,14 @@ def set_status(message):
 
 
 def gc_collect():
+    global last_gc_utc_s
+
+    # if not gc.isenabled():
+    #     gc.enable()
+        
     old_mem = gc.mem_free()
     gc.collect()
+    last_gc_utc_s = time.mktime(time.localtime())
     print("memory {} b -> {} b".format(old_mem, gc.mem_free()))
     
 
@@ -718,6 +725,12 @@ def log_last_error():
 # Updates the display
 def update_display():
     global next_disp_update
+    global last_gc_utc_s
+
+    if time.mktime(time.localtime()) > last_gc_utc_s + 10:
+        # Was occasionally getting a memory error on a network call, even with plenty of
+        # memory available. gc periodically to see if more is better.
+        gc_collect()
 
     if next_disp_update < time.monotonic():
         # Only update the display once per second.
