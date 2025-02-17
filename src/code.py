@@ -15,6 +15,7 @@ import displayio
 import gc
 import terminalio
 import traceback
+import sys
 from adafruit_display_shapes.rect import Rect
 from adafruit_display_text.label import Label
 from adafruit_bitmap_font import bitmap_font
@@ -30,6 +31,7 @@ import util_network
 import util
 import util_button
 import util_time
+
 
 # Our settings files
 from appconfig import appconfig
@@ -76,15 +78,15 @@ class ZoneInfo():
         self.dst_start = 0
         self.dst_end = 0
         self.next_check = 0
-        self.is_daytime = False
+        # self.is_daytime = False
 
         if config != None:
             if ('utc_offset' in config) and (config["utc_offset"] != -999):
                 self.utc_offset_sec = config["utc_offset"] * 60 * 60
 
             self.tz_abbr = config["tz_abbr"]
-            self.latitude = config["latitude"]
-            self.longitude = config["longitude"]
+            # self.latitude = config["latitude"]
+            # self.longitude = config["longitude"]
 
 
 class ClockLine():
@@ -535,11 +537,10 @@ def get_config():
 
                 print("got response")
                 # print(response)
+                print("JSON response {} bytes".format(len(response)))
 
                 # Parse the JSON response into a dictionary.
                 response = json.loads(response)
-
-                print(response)
 
                 # We don't *need* to read the config until validUntil to get updated 
                 # almanac info.
@@ -602,14 +603,14 @@ def get_config():
                 zone = ZoneInfo(None)
                 zone.utc_offset_sec = face['utcOffsetS']
                 zone.tz_abbr = face['loc_name']
-                zone.sunrise_utc_s = face['sunriseUtc']
-                zone.sunset_utc_s = face['sunsetUtc']
+                zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
+                zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
                 zone.dst_start = face['dstStart']
                 zone.dst_end = face['dstEnd']
-                zone.latitude = face['latitude']
-                zone.longitude = face['longitude']
+                # zone.latitude = face['latitude']
+                # zone.longitude = face['longitude']
                 zone.next_check = face['validUntilUtc']
-                zone.is_daytime = face['isDaytime']
+                # zone.is_daytime = face['isDaytime']
 
                 if idx == 0:
                     zone.tz_abbr = local_label
@@ -832,13 +833,13 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     if zone.sunrise_utc_s == zone.sunset_utc_s:
         # No almanac informat yet. Show in red.
         clock_lines[clock_lines_index].SetClockColor(color[2])
-    elif zone.is_daytime:
+    elif (now_s < zone.sunrise_utc_s) and (now_s < zone.sunset_utc_s):
         # sunrise/sunset stored in UTC
-        # daylight = green
-        clock_lines[clock_lines_index].SetClockColor(color[3])
-    else:
         # night = red
         clock_lines[clock_lines_index].SetClockColor(color[1])
+    else:
+        # daylight = green
+        clock_lines[clock_lines_index].SetClockColor(color[3])
 
     clock_lines[clock_lines_index].SetTime(now, show_colon)
 
@@ -862,6 +863,7 @@ inputs = {
     "dn": util_button.Input("dn", board.BUTTON_DOWN, button_dn_short, None)
 }
 
+print("version '{}'".format(sys.version)) 
 init_disp_clock()
 init_disp_nitelite()
 
