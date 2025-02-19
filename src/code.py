@@ -62,7 +62,7 @@ class ModeChange():
     
     def set_seconds(self, seconds):
         if seconds > 60 * 60:
-            # Absolute time
+            # More than an hour -> absolute time
             self.utc_seconds = seconds
         else:
             # Relative to current time
@@ -285,7 +285,10 @@ print("{} aux zones".format(aux_zones))
 
 
 def button_dn_short():
+    global next_config_read_utc_s
+
     util.log("button_dn short")
+    next_config_read_utc_s = time.mktime(time.localtime()) + 2
 
 
 def button_up_short():
@@ -349,6 +352,7 @@ def ensure_connected():
         util.log("connecting")
         set_status("net")
         try:
+            gc_collect()
             network.connect(2)
             util.log("Connected. IP Address {}".format(network.ip_address))
         except OSError as e:
@@ -509,12 +513,15 @@ def get_config():
     KEY_ENDPOINT = "config_endpoint"
     KEY_FEED = "config_feed"
     KEY_LOCAL_LABEL = 'local_label'
+    KEY_NITELITE = 'niteliteFrom'
 
     feed_valid = False
 
     global next_config_read_utc_s
     global zone_info
     global config_read
+    global nite_lite_on
+    global nite_lite_off
 
     # Only read the config if it's been a minute since the last read and we're connected.
     if ensure_connected():
@@ -615,6 +622,21 @@ def get_config():
                 if idx == 0:
                     zone.tz_abbr = local_label
 
+                    if KEY_NITELITE in response:
+                        # Get the local time so we have the correct date to use below. 
+                        local_time = util_time.add_seconds(time.localtime(), zone.utc_offset_sec)
+                        # Read the nite lite range, which is time of day in local time. 
+                        # Subtract the UTC offset to convert from local time to UTC.
+                        nite_lite_on = util_time.merge(local_time, util_time.parse_time(response['niteliteFrom']) - zone.utc_offset_sec)
+                        nite_lite_off = util_time.merge(local_time, util_time.parse_time(response['niteliteTo']) - zone.utc_offset_sec)
+                        print("nitelite {}..{}".format(util_time.format_time(nite_lite_on), util_time.format_time(nite_lite_off)))
+                        # Refresh the mode change
+                        get_mode_change()
+                        if mode_change.mode == DISPLAY_NITELITE:                            
+                            set_mode(DISPLAY_CLOCK)
+                        else:
+                            set_mode(DISPLAY_NITELITE)
+
                 zone_info.append(zone)
         else:
             # Use locations.py
@@ -626,9 +648,15 @@ def get_mode_change():
     global nite_lite_on
     global nite_lite_off
 
+    next_change_s = 0
+    next_mode = DISPLAY_CLOCK
     now_s = time.mktime(time.localtime())
     nite_lite_on_s = time.mktime(nite_lite_on)
     nite_lite_off_s = time.mktime(nite_lite_off)
+    if nite_lite_off_s < nite_lite_on_s:
+        # Make sure the off time is after the on time.
+        nite_lite_off = util_time.add_seconds(nite_lite_off, 24 * 60 * 60)
+        nite_lite_off_s = time.mktime(nite_lite_off)
     
     if nite_lite_on_s < now_s:
         if nite_lite_off_s < now_s:
@@ -821,7 +849,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         # Should only get this before the RTC has been set.
         clock_lines[0].zone_label.text = "???"
     elif int(round(zone.utc_offset_sec, 0)) == 0:
-        print("zone {} has no offset".format(clock_lines_index))
+        # print("zone {} has no offset".format(clock_lines_index))
         clock_lines[0].zone_label.text = "UTC"
     elif (clock_lines_index == 0) or (aux_zones < 4):
         clock_lines[clock_lines_index].zone_label.color = color[4]
@@ -831,10 +859,13 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
             clock_lines[clock_lines_index].zone_label.text = "???"
 
     if zone.sunrise_utc_s == zone.sunset_utc_s:
-        # No almanac informat yet. Show in red.
+        # No almanac information yet. Show in amber.
         clock_lines[clock_lines_index].SetClockColor(color[2])
-    elif (now_s < zone.sunrise_utc_s) and (now_s < zone.sunset_utc_s):
+    elif zone.sunrise_utc_s < zone.sunset_utc_s:
         # sunrise/sunset stored in UTC
+        # sunrise and sunset are always in the future. 
+        # If sunrise is before sunset, current time is before sunrise.
+        # If sunrise is after sunsent, current time is before sunset.
         # night = red
         clock_lines[clock_lines_index].SetClockColor(color[1])
     else:

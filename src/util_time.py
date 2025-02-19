@@ -1,3 +1,4 @@
+import math
 import re
 import time
 
@@ -8,8 +9,11 @@ import time
 #                   Cannot be converted to time_tuple or struct_time
 
 # Adds a specified number of seconds to a time_tuple
+# Returns a struct_time
 def add_seconds(time_tuple, seconds):
-    return time.localtime(time.mktime(time_tuple) + seconds)
+    result = time.localtime(time.mktime(time_tuple) + seconds)
+
+    return result
 
 
 # Formats a time_tuple as a string.
@@ -38,17 +42,26 @@ def hh_mm(time_struct, twelve_hour=True):
     return hour_string + ":{mm:02d}".format(mm=time_struct.tm_min) + postfix
 
 
+def merge(datepart, seconds):
+    # Convert seconds to h, m, s
+    h = math.floor(seconds / 60 / 60)
+    m = math.floor((seconds - h * 3600) / 60)
+    s = seconds - h * 3600 - m * 60
+    # Current date without the time part.
+    today = time.struct_time((datepart.tm_year, datepart.tm_mon, datepart.tm_mday, 0, 0, 0, 0, -1, -1))
+    result = add_seconds(today, seconds)
+
+    return result
+
 # Converts a formatted time string like 14:35:27 to a time in seconds.
 def parse_time(value):
     result = 0  
 
     m = re.search("(\d*):(\d*):(\d*)", value)
     if m:
-        result = (
-            int(m.group(1)), int(m.group(2)), int(m.group(3)),
-        )
+        result = 60 * (60 * int(m.group(1)) + int(m.group(2))) + int(m.group(3))
     else:
-        result = (-1, 0, 0)
+        result = 0
 
     return result
 
