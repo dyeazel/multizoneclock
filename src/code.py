@@ -75,9 +75,11 @@ class ZoneInfo():
         self.is_utc = False
         self.sunrise_utc_s = 0
         self.sunset_utc_s = 0
-        self.dst_start = 0
-        self.dst_end = 0
-        self.next_check = 0
+        self.valid_until_utc_s = 0
+        self.dst_start_utc_s = 0
+        self.dst_end_utc_s = 0
+        self.next_check_utc_s = 0
+        self.url = ""
         # self.is_daytime = False
 
         if config != None:
@@ -225,6 +227,7 @@ mode_change_temp = None
 last_error = None
 config_read = False
 last_gc_utc_s = 0
+local_label = 'LCL'
 # ------------------------------------------------------------------------------------
 
 
@@ -522,6 +525,7 @@ def get_config():
     global config_read
     global nite_lite_on
     global nite_lite_off
+    global local_label
 
     # Only read the config if it's been a minute since the last read and we're connected.
     if ensure_connected():
@@ -566,7 +570,7 @@ def get_config():
                     # Never read the config, so check sooner
                     next_config_read_utc_s = time.mktime(time.localtime()) + 5
 
-            print("next update at {}".format(util_time.format_time(time.localtime(next_config_read_utc_s))))
+            # print("next update at {}".format(util_time.format_time(time.localtime(next_config_read_utc_s))))
             # print("next update at {}".format(next_config_read_utc_s))
         else:
             # Get the most recent item from the feed.
@@ -604,43 +608,94 @@ def get_config():
 
         if feed_valid:
             # Get a list of faces from the feed.
-            zone_info = []
-            for idx in range(len(response['faces'])):
-                face = response['faces'][idx]
-                zone = ZoneInfo(None)
-                zone.utc_offset_sec = face['utcOffsetS']
-                zone.tz_abbr = face['loc_name']
-                zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
-                zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
-                zone.dst_start = face['dstStart']
-                zone.dst_end = face['dstEnd']
-                # zone.latitude = face['latitude']
-                # zone.longitude = face['longitude']
-                zone.next_check = face['validUntilUtc']
-                # zone.is_daytime = face['isDaytime']
+            if (response['faces'] != None) and (len(response['faces']) > 0):
+                read_faces(response['faces'])
 
-                if idx == 0:
-                    zone.tz_abbr = local_label
+                zone = zone_info[0]
+                zone.tz_abbr = local_label
 
-                    if KEY_NITELITE in response:
-                        # Get the local time so we have the correct date to use below. 
-                        local_time = util_time.add_seconds(time.localtime(), zone.utc_offset_sec)
-                        # Read the nite lite range, which is time of day in local time. 
-                        # Subtract the UTC offset to convert from local time to UTC.
-                        nite_lite_on = util_time.merge(local_time, util_time.parse_time(response['niteliteFrom']) - zone.utc_offset_sec)
-                        nite_lite_off = util_time.merge(local_time, util_time.parse_time(response['niteliteTo']) - zone.utc_offset_sec)
-                        print("nitelite {}..{}".format(util_time.format_time(nite_lite_on), util_time.format_time(nite_lite_off)))
-                        # Refresh the mode change
-                        get_mode_change()
-                        if mode_change.mode == DISPLAY_NITELITE:                            
-                            set_mode(DISPLAY_CLOCK)
-                        else:
-                            set_mode(DISPLAY_NITELITE)
+                if KEY_NITELITE in response:
+                    # Get the local time so we have the correct date to use below. 
+                    local_time = util_time.add_seconds(time.localtime(), zone.utc_offset_sec)
+                    # Read the nite lite range, which is time of day in local time. 
+                    # Subtract the UTC offset to convert from local time to UTC.
+                    nite_lite_on = util_time.merge(local_time, util_time.parse_time(response['niteliteFrom']) - zone.utc_offset_sec)
+                    nite_lite_off = util_time.merge(local_time, util_time.parse_time(response['niteliteTo']) - zone.utc_offset_sec)
+                    print("nitelite {}..{}".format(util_time.format_time(nite_lite_on), util_time.format_time(nite_lite_off)))
 
-                zone_info.append(zone)
-        else:
+
+                    # nite_lite_off_label.text = response['niteliteTo']
+
+                    # Refresh the mode change
+                    get_mode_change()
+                    print("Will change to {} at {}".format(mode_change.mode, util_time.format_time(time.localtime(mode_change.utc_seconds))))
+                    if mode_change.mode == DISPLAY_NITELITE:                            
+                        set_mode(DISPLAY_CLOCK)
+                    else:
+                        set_mode(DISPLAY_NITELITE)
+
+            elif (response['faceUrls'] != None) and (len(response['faceUrls']) > 0):
+                read_urls(response['faceUrls'])
+
+        elif len(zone_info) == 0:
             # Use locations.py
             load_locations(locations)
+
+
+def read_faces(faces):
+    KEY_ID = 'id'
+
+    global zone_info
+
+    for idx in range(len(faces)):
+        face = faces[idx]
+        
+        if idx < len(zone_info):
+            zone = zone_info[idx]
+            if zone.id != face[KEY_ID]:
+                print("Replacing zone {} with {}".format(zone.id, face[KEY_ID]))
+
+                # ID changed for this zone. 
+                # Create a new one and replace
+                zone = ZoneInfo(None)
+                zone_info[idx] = zone
+            else:
+                print("Zone OK {}".format(face[KEY_ID]))
+        else:
+            print("Adding zone {}".format(face[KEY_ID]))
+            
+            zone = ZoneInfo(None)
+            zone_info.append(zone)
+
+        update_zone(zone, face)
+
+
+def read_urls(urls):
+    global zone_info
+
+    for idx in range(len(urls)):
+        url = urls[idx]
+
+        if idx < len(zone_info):
+            # Existing zone
+            zone = zone_info[idx]
+            if zone.url != url:
+                print("Replacing zone {} with {}".format(zone.url, url))
+
+                # URL for this index has changed
+                # Create a new one and replace
+                zone = ZoneInfo(None)
+                zone_info[idx] = zone
+            else:
+                print("Zone OK {}".format(url))
+                print("...will update at {}".format(util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+        else:
+            print("Adding zone {}".format(url))
+            # New zone
+            zone = ZoneInfo(None)
+            zone_info.append(zone)
+
+        zone.url = url
 
 
 def get_mode_change():
@@ -828,13 +883,12 @@ def update_rtc():
 
 # Updates the time displayed in a block
 def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
+    global local_label
+
     # Current UTC time from our clock, in seconds.
     now_utc_s = time.mktime(time.localtime())
 
     # Current time in zone, in seconds.
-
-    # print("{} + {} = {}".format(now_utc_s, zone['utcOffsetS'], now_utc_s + zone['utcOffsetS']))
-
     now_s = now_utc_s + zone.utc_offset_sec
 
     if now_s < 0:
@@ -850,13 +904,14 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         clock_lines[0].zone_label.text = "???"
     elif int(round(zone.utc_offset_sec, 0)) == 0:
         # print("zone {} has no offset".format(clock_lines_index))
-        clock_lines[0].zone_label.text = "UTC"
+        if clock_lines_index == 0:
+            clock_lines[clock_lines_index].zone_label.text = "UTC"
     elif (clock_lines_index == 0) or (aux_zones < 4):
         clock_lines[clock_lines_index].zone_label.color = color[4]
         if zone.tz_abbr != None:
             clock_lines[clock_lines_index].zone_label.text = zone.tz_abbr
         else:
-            clock_lines[clock_lines_index].zone_label.text = "???"
+            clock_lines[clock_lines_index].zone_label.text = local_label
 
     if zone.sunrise_utc_s == zone.sunset_utc_s:
         # No almanac information yet. Show in amber.
@@ -887,6 +942,61 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     x = round(now[5] * seconds_incr)
     if x != seconds_rect.x:
         seconds_rect.x = x
+
+
+# Updates the values in a zone with data read from an API call.
+# zone      The zone to update
+# face      The dictionary from the API call
+def update_zone(zone, face):
+    global zone_info
+
+    zone.id = face['id']
+    zone.utc_offset_sec = face['utcOffsetS']
+    zone.tz_abbr = face['loc_name']
+    zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
+    zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
+    zone.dst_start_utc_s = face['dstStart']
+    zone.dst_end_utc_s = face['dstEnd']
+    # zone.latitude = face['latitude']
+    # zone.longitude = face['longitude']
+    zone.next_check_utc_s = util_time.parse_datetime(face['validUntilUtc'])
+    zone.valid_until_utc_s = util_time.parse_datetime(face['validUntilUtc'])
+    # zone.is_daytime = face['isDaytime']
+
+    print("Zone {} will update at {}".format(zone.id, util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+
+
+# Reads zone info from an API endpoint
+# zone  The zone to update. Should have a valid url.
+def read_zone(zone):
+    if (zone.url != None) and (zone.url != ""):
+        if ensure_connected():
+            try:
+                print("Reading {}".format(zone.url))
+                # Call the config endpoint
+                response = network.fetch_data(zone.url)
+                gc_collect()
+
+                print("got response")
+                # print(response)
+                print("JSON response {} bytes".format(len(response)))
+
+                # Parse the JSON response into a dictionary.
+                face = json.loads(response)
+                # Update the zone values
+                update_zone(zone, face)
+
+            except Exception as ex:
+                print(traceback.format_exception(ex))
+                print("Error occurred updating from {}".format(zone.url))
+
+                zone.next_check_utc_s = time.mktime(time.localtime()) + 5
+                zone.valid_until_utc_s = zone.next_check_utc_s
+
+        else:
+            # Wait a little for the next check.
+            zone.next_check_utc_s = time.mktime(time.localtime()) + 5
+            zone.valid_until_utc_s = zone.next_check_utc_s
 
 
 inputs = {
@@ -943,6 +1053,13 @@ while True:
                 # We already have this from startup, but get it every time so that location updates
                 # can be captured at least once per hour.
                 get_config()
+
+            for idx in range(len(zone_info)):
+                zone = zone_info[idx]
+                if zone.valid_until_utc_s < now_s:
+                    read_zone(zone)
+                    # Update the display after each read. This is fast, and it will update 
+                    update_display()
 
             if now_s >= next_disp_update:
                 # Update the displayed time.
