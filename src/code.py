@@ -41,6 +41,12 @@ from locations import locations
 # --    Classes
 # ------------------------------------------------------------------------------------
 
+class AuxScreenLine():
+    def __init__(self, color, text) -> None:
+        self.color = color
+        self.text = text
+
+
 class ModeChange():
     def __init__(self, mode, seconds) -> None:
         self.mode = mode
@@ -145,7 +151,7 @@ class ClockLine():
         self.pm_marker = Rect(max_hr_width, 2, 1, 1, fill=util.fix_color(0x000000))
         self.ClockGroup.append(self.pm_marker)
         # Color for the PM marker if it is visible.
-        self.pm_marker_color = color[4]
+        self.pm_marker_color = color[COLOR_Blue]
 
         # Add our group to the parent group.
         display_group.append(self.ClockGroup)
@@ -198,7 +204,8 @@ DEBUG = False
 
 DISPLAY_CLOCK = 0
 DISPLAY_NITELITE = 1
-DISPLAY_NET = 2
+DISPLAY_NITELITE_INFO = 2
+DISPLAY_NET_INFO = 3
 # ------------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------------
@@ -207,13 +214,16 @@ DISPLAY_NET = 2
 display_mode = DISPLAY_CLOCK
 display_mode_preferred = DISPLAY_CLOCK
 disp_grp_clock = None
-disp_grp_net = None
 disp_grp_nitelite = None
+disp_grp_aux = None
+aux_labels = []
 next_config_read_utc_s = 0
 next_disp_update = 0
 next_rtc_update_utc_s = 0
-nite_lite_on = time.localtime()
-nite_lite_off = time.localtime()
+nite_lite_on_str = "0:00"
+nite_lite_off_str = "0:00"
+nite_lite_on_time = time.localtime()
+nite_lite_off_time = time.localtime()
 # Start this at zero. It will be incremented before the first read.
 aux_zone_index = 0
 next_aux_zone_time = 0
@@ -228,6 +238,7 @@ last_error = None
 config_read = False
 last_gc_utc_s = 0
 local_label = 'LCL'
+aux_screen_lines = []
 # ------------------------------------------------------------------------------------
 
 
@@ -254,12 +265,17 @@ display = hardware.graphics.display
 # This is used for Matrix Portal.
 network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
 # --- Drawing setup ---
+COLOR_Black = 0
+COLOR_Red = 1
+COLOR_Amber = 2
+COLOR_Green = 3
+COLOR_Blue = 4
 color = displayio.Palette(5)  # Create a color palette
-color[0] = util.fix_color(0x000000)  # black background
-color[1] = util.fix_color(0xFF0000)  # red
-color[2] = util.fix_color(0xCC4000)  # amber
-color[3] = util.fix_color(0x85FF00)  # greenish
-color[4] = util.fix_color(0x0000FF)  # blue
+color[COLOR_Black] = util.fix_color(0x000000)  # black background
+color[COLOR_Red] = util.fix_color(0xFF0000)  # red
+color[COLOR_Amber] = util.fix_color(0xCC4000)  # amber
+color[COLOR_Green] = util.fix_color(0x85FF00)  # greenish
+color[COLOR_Blue] = util.fix_color(0x0000FF)  # blue
 
 aux_zones = appconfig["aux_zones"]
 
@@ -322,31 +338,52 @@ def button_up_short():
 def set_mode(new_mode):
     global display_mode
     global mode_change_temp
-
-    if display_mode > DISPLAY_NET:
-        # Handle rollover
-        display_mode = DISPLAY_CLOCK
+    global aux_screen_lines
+    global aux_labels
 
     if new_mode != display_mode:
         # mode has changed.
         display_mode = new_mode
+        if display_mode > DISPLAY_NET_INFO:
+            # Handle rollover
+            display_mode = DISPLAY_CLOCK
+
+        print("mode {}".format(display_mode))
+
         # Change the display.
         if display_mode == DISPLAY_CLOCK:
             display.root_group = disp_grp_clock
         elif display_mode == DISPLAY_NITELITE:
             display.root_group = disp_grp_nitelite
-        elif display_mode == DISPLAY_NET:
-            init_disp_net()
-            display.root_group = disp_grp_net
+        elif display_mode > DISPLAY_NITELITE:
+            init_disp_aux()
+            display.root_group = disp_grp_aux
+
+            aux_index = display_mode - DISPLAY_NITELITE_INFO
+            print("aux screen {}".format(aux_index))
+            # Labels for the current mode.
+            lines = aux_screen_lines[aux_index]
+            print("lines: {}".format(len(lines)))
+            # Set the text areas
+            for i in range(len(lines)):
+                print("{}: {}".format(i, lines[i].text))
+
+                aux_labels[i].color = lines[i].color
+                aux_labels[i].text = lines[i].text
+            
+            # Clear any ones we don't use
+            for i in range(len(lines), len(aux_labels)):
+                aux_labels[i].text = ""
         else:
             display_mode = DISPLAY_CLOCK
             display.root_group = disp_grp_clock
 
-        if (mode_change_temp != None) and (mode_change_temp.mode == display_mode):
-            # No need for the temporary change.
-            mode_change_temp.invalidate()
-        elif display_mode == display_mode_preferred:            
-            mode_change_temp.invalidate()
+        if mode_change_temp != None:
+            if mode_change_temp.mode == display_mode:
+                # No need for the temporary change.
+                mode_change_temp.invalidate()
+            elif display_mode == display_mode_preferred:            
+                mode_change_temp.invalidate()
 
 
 def ensure_connected():
@@ -419,9 +456,7 @@ def init_disp_clock():
                 if idx == 0:
                     top += 3
 
-            # print("zone {} at ({}, {})".format(idx, clock_lines[idx].ClockGroup.x, clock_lines[idx].ClockGroup.y))
-
-            clock_lines[idx].zone_label.color = color[4]
+            clock_lines[idx].zone_label.color = color[COLOR_Blue]
 
         line_y = clock_lines[0].clock_height + 2
         # Solid horizontal line separating the two times.
@@ -444,38 +479,61 @@ def init_disp_clock():
         disp_grp_clock.append(warn_rect)
 
 
-ip_label = None
+def init_disp_aux():
+    global aux_labels
+    global disp_grp_aux
+
+    init_disp_nitelite()
+    init_disp_net()
+    if disp_grp_aux == None:
+        disp_grp_aux = displayio.Group() 
+
+        aux_labels = []
+        for i in range(3):
+            label = Label(font2)
+            label.anchor_point = (0, 0)
+            label.anchored_position = (0, i * font2Height)
+
+            print("label at ({}, {})".format(0, i * font2Height))
+
+            aux_labels.append(label)
+            # self.zone_label.scrolling = True
+            disp_grp_aux.append(label)
+
+            label.color = util.fix_color(color[COLOR_Blue])
+            label.text = "..."
+
+
 def init_disp_net():
-    global disp_grp_net
-    global ip_label
+    global aux_screen_lines
 
-    if disp_grp_net == None:
-        disp_grp_net = displayio.Group() 
+    init_disp_nitelite()
+    if len(aux_screen_lines) < 2:
+        lines = []
+        lines.append(AuxScreenLine(color[COLOR_Red], "Address"))
 
-        zone_label = Label(font2)
-        zone_label.anchor_point = (0, 0)
-        zone_label.anchored_position = (0, 0)
-        # self.zone_label.scrolling = True
-        disp_grp_net.append(zone_label)
-        
-        zone_label.color = util.fix_color(0xFF0000)
-        zone_label.text = "Addr"
+        line = AuxScreenLine(color[COLOR_Green], "...")
+        lines.append(line)
 
-        ip_label = Label(font2)
-        ip_label.anchor_point = (0, 0)
-        ip_label.anchored_position = (0, 15)
-        # self.zone_label.scrolling = True
-        disp_grp_net.append(ip_label)
+        if ensure_connected():
+            line.text = network.ip_address
 
-        ip_label.color = util.fix_color(0x0000FF)
-        ip_label.text = "0.0.0.0"
-
-    if ensure_connected():
-        ip_label.text = network.ip_address
+        aux_screen_lines.append(lines)
 
 
 def init_disp_nitelite():
+    global nite_lite_on_time
+    global nite_lite_off_time
+    global aux_screen_lines
     global disp_grp_nitelite
+
+    if len(aux_screen_lines) < 1:
+        lines = []
+        lines.append(AuxScreenLine(color[COLOR_Amber], "nite lite"))
+        lines.append(AuxScreenLine(color[COLOR_Blue], "-:--"))
+        lines.append(AuxScreenLine(color[COLOR_Green], "-:--"))
+
+        aux_screen_lines.append(lines)
 
     if disp_grp_nitelite == None:
         disp_grp_nitelite = displayio.Group() 
@@ -523,8 +581,12 @@ def get_config():
     global next_config_read_utc_s
     global zone_info
     global config_read
-    global nite_lite_on
-    global nite_lite_off
+    global nite_lite_on_time
+    global nite_lite_off_time
+    global nite_lite_on_str
+    global nite_lite_off_str
+    global nite_lite_label
+    global nite_lite_off_label
     global local_label
 
     # Only read the config if it's been a minute since the last read and we're connected.
@@ -607,6 +669,11 @@ def get_config():
                 response = json.loads(response['last_value'])
 
         if feed_valid:
+            if KEY_NITELITE in response:
+                # Read the nite lite range, which is time of day in local time. 
+                nite_lite_on_str = response['niteliteFrom']
+                nite_lite_off_str = response['niteliteTo']
+
             # Get a list of faces from the feed.
             if (response['faces'] != None) and (len(response['faces']) > 0):
                 read_faces(response['faces'])
@@ -615,24 +682,7 @@ def get_config():
                 zone.tz_abbr = local_label
 
                 if KEY_NITELITE in response:
-                    # Get the local time so we have the correct date to use below. 
-                    local_time = util_time.add_seconds(time.localtime(), zone.utc_offset_sec)
-                    # Read the nite lite range, which is time of day in local time. 
-                    # Subtract the UTC offset to convert from local time to UTC.
-                    nite_lite_on = util_time.merge(local_time, util_time.parse_time(response['niteliteFrom']) - zone.utc_offset_sec)
-                    nite_lite_off = util_time.merge(local_time, util_time.parse_time(response['niteliteTo']) - zone.utc_offset_sec)
-                    print("nitelite {}..{}".format(util_time.format_time(nite_lite_on), util_time.format_time(nite_lite_off)))
-
-
-                    # nite_lite_off_label.text = response['niteliteTo']
-
-                    # Refresh the mode change
-                    get_mode_change()
-                    print("Will change to {} at {}".format(mode_change.mode, util_time.format_time(time.localtime(mode_change.utc_seconds))))
-                    if mode_change.mode == DISPLAY_NITELITE:                            
-                        set_mode(DISPLAY_CLOCK)
-                    else:
-                        set_mode(DISPLAY_NITELITE)
+                    set_nitelite(zone.utc_offset_sec)
 
             elif (response['faceUrls'] != None) and (len(response['faceUrls']) > 0):
                 read_urls(response['faceUrls'])
@@ -640,6 +690,35 @@ def get_config():
         elif len(zone_info) == 0:
             # Use locations.py
             load_locations(locations)
+
+
+def set_nitelite(utc_offset_s):
+    global aux_screen_lines
+    global nite_lite_on_time
+    global nite_lite_off_time
+
+    # Get the local time so we have the correct date to use below. 
+    local_time = util_time.add_seconds(time.localtime(), utc_offset_s)
+    # Subtract the UTC offset to convert from local time to UTC.
+    nite_lite_on_time = util_time.merge(local_time, util_time.parse_time(nite_lite_on_str) - utc_offset_s)
+    nite_lite_off_time = util_time.merge(local_time, util_time.parse_time(nite_lite_off_str) - utc_offset_s)
+    on_local = util_time.add_seconds(nite_lite_on_time, utc_offset_s)
+    off_local = util_time.add_seconds(nite_lite_off_time, utc_offset_s)
+    print("nitelite {}..{}".format(util_time.hh_mm(on_local), util_time.hh_mm(off_local)))
+
+    # Need to init the nitelite so we can access lines.
+    init_disp_nitelite()
+    lines = aux_screen_lines[0]
+    lines[1].text = " {}".format(util_time.hh_mm(on_local, False))
+    lines[2].text = " {}".format(util_time.hh_mm(off_local, False))
+
+    # Refresh the mode change
+    get_mode_change()
+    print("Will change to {} at {}".format(mode_change.mode, util_time.format_time(time.localtime(mode_change.utc_seconds + utc_offset_s))))
+    if mode_change.mode == DISPLAY_NITELITE:                            
+        set_mode(DISPLAY_CLOCK)
+    else:
+        set_mode(DISPLAY_NITELITE)
 
 
 def read_faces(faces):
@@ -700,41 +779,55 @@ def read_urls(urls):
 
 def get_mode_change():
     global mode_change
-    global nite_lite_on
-    global nite_lite_off
+    global nite_lite_on_time
+    global nite_lite_off_time
 
     next_change_s = 0
     next_mode = DISPLAY_CLOCK
     now_s = time.mktime(time.localtime())
-    nite_lite_on_s = time.mktime(nite_lite_on)
-    nite_lite_off_s = time.mktime(nite_lite_off)
+    nite_lite_on_s = time.mktime(nite_lite_on_time)
+    nite_lite_off_s = time.mktime(nite_lite_off_time)
     if nite_lite_off_s < nite_lite_on_s:
         # Make sure the off time is after the on time.
-        nite_lite_off = util_time.add_seconds(nite_lite_off, 24 * 60 * 60)
-        nite_lite_off_s = time.mktime(nite_lite_off)
+        nite_lite_off_time = util_time.add_seconds(nite_lite_off_time, 24 * 60 * 60)
+        nite_lite_off_s = time.mktime(nite_lite_off_time)
     
-    if nite_lite_on_s < now_s:
-        if nite_lite_off_s < now_s:
-            s = now_s
-            mode = -1
-        else:
-            s = nite_lite_off_s
-            mode = DISPLAY_CLOCK
+    print("get_mode_change {} : {}..{}".format(util_time.format_time(time.localtime(now_s)), util_time.format_time(nite_lite_on_time), util_time.format_time(nite_lite_off_time)))
+
+    #     on    0:00    off     current     next
+    #  1                        clock       nitelite
+    #         2                 nitelite    clock
+    #                 3         clock       nitelite
+    if now_s < nite_lite_on_s:
+        # Case 1
+        # Before the nitelite turns on.
+        next_change_s = nite_lite_on_s
+        next_mode = DISPLAY_NITELITE
+        print("case 1")
     else:
-        if nite_lite_off_s < nite_lite_on_s:
-            s = nite_lite_off_s
-            mode = DISPLAY_CLOCK
+        if now_s < nite_lite_off_s:
+            # Case 2
+            next_change_s = nite_lite_off_s
+            next_mode = DISPLAY_CLOCK
+            print("case 2")
         else:
-            s = nite_lite_on_s 
-            mode = DISPLAY_NITELITE
+            # Case 3
+            # Out of the nitelite zone. Advance start and end by 24 hours.
+            nite_lite_on_time = util_time.add_seconds(nite_lite_on_time, 24 * 60 * 60)
+            nite_lite_off_time = util_time.add_seconds(nite_lite_off_time, 24 * 60 * 60)
+            nite_lite_on_s = time.mktime(nite_lite_on_time)
+
+            # Next mode change is when the nitelite goes on.
+            next_change_s = nite_lite_on_s 
+            # No nitelite, so show the clock.
+            next_mode = DISPLAY_NITELITE
+            print("case 3")
 
     if (mode_change == None):
-        mode_change = ModeChange(mode, s)
-    else:
-        mode_change.mode = mode
-        mode_change.utc_seconds = s
-
-    print("Will change to {} at {}".format(mode, util_time.format_time(time.localtime(s))))
+        mode_change = ModeChange(next_mode, next_change_s)
+    elif (next_mode != mode_change.mode) or (next_change_s != mode_change.utc_seconds):
+        mode_change.mode = next_mode
+        mode_change.set_seconds(next_change_s)
 
 
 def parse_time(value, zone):
@@ -907,7 +1000,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         if clock_lines_index == 0:
             clock_lines[clock_lines_index].zone_label.text = "UTC"
     elif (clock_lines_index == 0) or (aux_zones < 4):
-        clock_lines[clock_lines_index].zone_label.color = color[4]
+        clock_lines[clock_lines_index].zone_label.color = color[COLOR_Blue]
         if zone.tz_abbr != None:
             clock_lines[clock_lines_index].zone_label.text = zone.tz_abbr
         else:
@@ -915,17 +1008,17 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
 
     if zone.sunrise_utc_s == zone.sunset_utc_s:
         # No almanac information yet. Show in amber.
-        clock_lines[clock_lines_index].SetClockColor(color[2])
+        clock_lines[clock_lines_index].SetClockColor(color[COLOR_Amber])
     elif zone.sunrise_utc_s < zone.sunset_utc_s:
         # sunrise/sunset stored in UTC
         # sunrise and sunset are always in the future. 
         # If sunrise is before sunset, current time is before sunrise.
         # If sunrise is after sunsent, current time is before sunset.
         # night = red
-        clock_lines[clock_lines_index].SetClockColor(color[1])
+        clock_lines[clock_lines_index].SetClockColor(color[COLOR_Red])
     else:
         # daylight = green
-        clock_lines[clock_lines_index].SetClockColor(color[3])
+        clock_lines[clock_lines_index].SetClockColor(color[COLOR_Green])
 
     clock_lines[clock_lines_index].SetTime(now, show_colon)
 
@@ -968,7 +1061,7 @@ def update_zone(zone, face):
 
 # Reads zone info from an API endpoint
 # zone  The zone to update. Should have a valid url.
-def read_zone(zone):
+def read_zone(zone, is_primary):
     if (zone.url != None) and (zone.url != ""):
         if ensure_connected():
             try:
@@ -985,6 +1078,9 @@ def read_zone(zone):
                 face = json.loads(response)
                 # Update the zone values
                 update_zone(zone, face)
+
+                if is_primary:
+                    set_nitelite(zone.utc_offset_sec)
 
             except Exception as ex:
                 print(traceback.format_exception(ex))
@@ -1034,7 +1130,7 @@ while True:
     if (mode_change_temp != None) and mode_change_temp.isvalid() and mode_change_temp.passed():
         # Change the mode.
         set_mode(mode_change_temp.mode)
-        # Remote the temporary mode.
+        # Remove the temporary mode.
         mode_change_temp.invalidate()
     elif (mode_change != None) and mode_change.isvalid() and mode_change.passed():
         # Change the mode.
@@ -1057,7 +1153,7 @@ while True:
             for idx in range(len(zone_info)):
                 zone = zone_info[idx]
                 if zone.valid_until_utc_s < now_s:
-                    read_zone(zone)
+                    read_zone(zone, idx == 0)
                     # Update the display after each read. This is fast, and it will update 
                     update_display()
 
@@ -1103,7 +1199,7 @@ while True:
             next_check = time.monotonic() + 10 * 60
             clock_lines[0].zone_label.text = "err"
 
-        clock_lines[1].zone_label.color = color[4]
+        clock_lines[1].zone_label.color = color[COLOR_Blue]
 
         update_display()
 
