@@ -405,6 +405,9 @@ def ensure_connected():
             print("RuntimeError in ensure_connected")
             print(e)
 
+    if network.is_connected:
+        update_ip_address(network.ip_address)
+
     return network.is_connected
 
 # Initializes the clock display with all of the areas for different times.
@@ -514,14 +517,13 @@ def init_disp_net():
     if len(aux_screen_lines) < 2:
         lines = []
         lines.append(AuxScreenLine(color[COLOR_Red], "Address"))
-
-        line = AuxScreenLine(color[COLOR_Green], "...")
-        lines.append(line)
-
-        if ensure_connected():
-            line.text = network.ip_address
+        lines.append(AuxScreenLine(color[COLOR_Green], "-.-"))
+        lines.append(AuxScreenLine(color[COLOR_Green], ".-.-"))
 
         aux_screen_lines.append(lines)
+        
+        # This will update the lines from above with the current IP address
+        ensure_connected()
 
 
 def init_disp_nitelite():
@@ -929,6 +931,16 @@ def update_display():
             else:
                 # Update the last line with the current auxilliary zone.
                 update_time(zone=zone_info[aux_zone_index], clock_lines_index = idx)
+
+
+def update_ip_address(ip_address):
+    parts = ip_address.split(".")
+    
+    # Make sure the lines are defined
+    init_disp_net()
+    line = aux_screen_lines[1]
+    line[1].text = "{}.{}".format(parts[0], parts[1])
+    line[2].text = " .{}.{}".format(parts[2], parts[3])
 
 
 def update_rtc():
