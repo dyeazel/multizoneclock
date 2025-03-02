@@ -96,6 +96,9 @@ class ZoneInfo():
             # self.latitude = config["latitude"]
             # self.longitude = config["longitude"]
 
+    def is_valid(self):
+        return self.sunrise_utc_s != self.sunset_utc_s
+
 
 class ClockLine():
     def __init__(self, display_group, clock_font, clock_font_height, label_font, label_font_height):
@@ -687,6 +690,13 @@ def get_config():
             elif (response['faceUrls'] != None) and (len(response['faceUrls']) > 0):
                 read_urls(response['faceUrls'])
 
+                if len(zone_info) > 0:
+                    zone = zone_info[0]
+                    if zone.is_valid():
+                        # We've already read the zone info from the provide URL. 
+                        # Assume that the UTC offset is correct and set the nitelite.
+                        set_nitelite(zone.utc_offset_sec)
+
         elif len(zone_info) == 0:
             # Use locations.py
             load_locations(locations)
@@ -1006,7 +1016,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         else:
             clock_lines[clock_lines_index].zone_label.text = local_label
 
-    if zone.sunrise_utc_s == zone.sunset_utc_s:
+    if not zone.is_valid():
         # No almanac information yet. Show in amber.
         clock_lines[clock_lines_index].SetClockColor(color[COLOR_Amber])
     elif zone.sunrise_utc_s < zone.sunset_utc_s:
