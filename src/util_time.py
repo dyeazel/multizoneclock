@@ -69,15 +69,23 @@ def parse_time(value):
 def parse_datetime(value):
     result = 0
 
-    m = re.search("(\d*)-(\d*)-(\d*)T(\d*):(\d*):(\d*)", value)
+    # it would be nice to return decimal seconds, but that isn't allowed.
+    # m = re.search("(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+.?\d*)", value)
+    m = re.search("(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)", value)
     if m:
-        t = (
-            int(m.group(1)), int(m.group(2)), int(m.group(3)),
-            int(m.group(4)), int(m.group(5)), int(m.group(6)),
-            -1, -1, -1,
-        )
+        year = int(m.group(1))
+        if (year == 0) or (year == 9999):
+            print("WARNING: invalid date in {}".format(value))
+        else:
+            t = (
+                int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                int(m.group(4)), int(m.group(5)), int(m.group(6)),
+                -1, -1, -1,
+            )
 
-        result = time.mktime(t)
+            result = time.mktime(t)
+    else:
+        print("WARNING: parse_datetime no match in {}".format(value))
 
     return result
 

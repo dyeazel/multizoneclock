@@ -15,6 +15,7 @@ import displayio
 import gc
 import terminalio
 import traceback
+import rtc
 import sys
 from adafruit_display_shapes.rect import Rect
 from adafruit_display_text.label import Label
@@ -74,6 +75,7 @@ class ModeChange():
             # Relative to current time
             self.utc_seconds = time.mktime(time.localtime()) + seconds
 
+        print("Will change to {} at {}".format(self.mode, util_time.format_time(time.localtime(self.utc_seconds))))
 
 class ZoneInfo():
     def __init__(self, config):
@@ -580,6 +582,7 @@ def get_config():
     KEY_FEED = "config_feed"
     KEY_LOCAL_LABEL = 'local_label'
     KEY_NITELITE = 'niteliteFrom'
+    KEY_RTC = 'dateTimeUtc'
 
     feed_valid = False
 
@@ -623,7 +626,11 @@ def get_config():
                 # We don't *need* to read the config until validUntil to get updated 
                 # almanac info.
                 # Note that we also read it when the RTC has been read.
+                # NOTE: This will be zero if the service returns URLs for clock faces.
                 next_config_read_utc_s = util_time.parse_datetime(response['validUntilUtc'])
+                if next_config_read_utc_s == 0:
+                    print("WARNING: Next config read == 0")
+                    
                 config_read = True
                 feed_valid = True                
             except Exception as ex:
@@ -674,9 +681,17 @@ def get_config():
                 response = json.loads(response['last_value'])
 
         if feed_valid:
+            if KEY_RTC in response:
+                utc_s = util_time.parse_datetime(response[KEY_RTC])
+                print("setting RTC from config {} -> {}".format(response[KEY_RTC], utc_s))
+                set_rtc(time.localtime(utc_s))
+
+            if next_config_read_utc_s == 0:
+                next_config_read_utc_s = next_rtc_update_utc_s
+
             if KEY_NITELITE in response:
                 # Read the nite lite range, which is time of day in local time. 
-                nite_lite_on_str = response['niteliteFrom']
+                nite_lite_on_str = response[KEY_NITELITE]
                 nite_lite_off_str = response['niteliteTo']
 
             # Get a list of faces from the feed.
@@ -770,7 +785,7 @@ def read_urls(urls):
         if idx < len(zone_info):
             # Existing zone
             zone = zone_info[idx]
-            if zone.url != url:
+            if (zone.url != url) or (zone.valid_until_utc_s == 0):
                 print("Replacing zone {} with {}".format(zone.url, url))
 
                 # URL for this index has changed
@@ -779,6 +794,7 @@ def read_urls(urls):
                 zone_info[idx] = zone
             else:
                 print("Zone OK {}".format(url))
+                print("...will update at {} + {} -> {}".format(zone.valid_until_utc_s, zone_info[0].utc_offset_sec, zone.valid_until_utc_s + zone_info[0].utc_offset_sec))
                 print("...will update at {}".format(util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
         else:
             print("Adding zone {}".format(url))
@@ -911,6 +927,7 @@ def log_last_error():
         # Clear so we don't write it again.
         last_error = None
 
+
 # Updates the display
 def update_display():
     global next_disp_update
@@ -943,6 +960,32 @@ def update_ip_address(ip_address):
     line[2].text = " .{}.{}".format(parts[2], parts[3])
 
 
+# Sets the next time the RTC should be checked.
+def set_next_rtc():
+    global next_rtc_update_utc_s
+    global zone_info
+
+    # Check time again in an hour
+    next_rtc_update_utc_s = time.mktime(time.localtime()) + 60 * 60
+
+    # Next update time, in time_tuple.
+    next_tuple = time.localtime(next_rtc_update_utc_s)
+    # Update at about 5 minutes past the hour.
+    next_rtc_update_utc_s = next_rtc_update_utc_s - (next_tuple[4] * 60) + 5 * 60
+
+    if len(zone_info) > 0:
+        print("next RTC update at {}".format(util_time.format_time(time.localtime(next_rtc_update_utc_s + zone_info[0].utc_offset_sec))))
+    else:
+        print("next RTC update at {} UTC".format(util_time.format_time(time.localtime(next_rtc_update_utc_s))))
+        
+
+# Sets the RTC
+def set_rtc(time_struct):
+    r = rtc.RTC()
+    r.datetime = time_struct
+    set_next_rtc()
+
+
 def update_rtc():
     global next_rtc_update_utc_s
 
@@ -972,13 +1015,7 @@ def update_rtc():
             # Clock drift, in seconds.
             drift = (t1 - t0) - lag
 
-            # Check time again in an hour
-            next_rtc_update_utc_s = time.mktime(time.localtime()) + 60 * 60
-
-            # Next update time, in time_tuple.
-            next_tuple = time.localtime(next_rtc_update_utc_s)
-            # Update at about 5 minutes past the hour.
-            next_rtc_update_utc_s = next_rtc_update_utc_s - (next_tuple[4] * 60) + 5 * 60
+            set_next_rtc()
 
             # network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
             util.log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update_utc_s))))
@@ -1066,17 +1103,25 @@ def update_zone(zone, face):
     global zone_info
 
     zone.id = face['id']
+    
     zone.utc_offset_sec = face['utcOffsetS']
     zone.tz_abbr = face['loc_name']
-    zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
-    zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
-    zone.dst_start_utc_s = face['dstStart']
-    zone.dst_end_utc_s = face['dstEnd']
-    # zone.latitude = face['latitude']
-    # zone.longitude = face['longitude']
-    zone.next_check_utc_s = util_time.parse_datetime(face['validUntilUtc'])
-    zone.valid_until_utc_s = util_time.parse_datetime(face['validUntilUtc'])
-    # zone.is_daytime = face['isDaytime']
+
+    if face['sunriseUtc'] == '0001-01-01T00:00:00':
+        print("BAD DATA: ".format(json.dumps(face)))
+
+        zone.next_check_utc_s = time.mktime(time.localtime()) + 5
+        zone.valid_until_utc_s = zone.next_check_utc_s
+    else:
+        zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
+        zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
+        zone.dst_start_utc_s = face['dstStart']
+        zone.dst_end_utc_s = face['dstEnd']
+        # zone.latitude = face['latitude']
+        # zone.longitude = face['longitude']
+        zone.next_check_utc_s = util_time.parse_datetime(face['validUntilUtc'])
+        zone.valid_until_utc_s = util_time.parse_datetime(face['validUntilUtc'])
+        # zone.is_daytime = face['isDaytime']
 
     print("Zone {} will update at {}".format(zone.id, util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
 
@@ -1116,6 +1161,8 @@ def read_zone(zone, is_primary):
             zone.next_check_utc_s = time.mktime(time.localtime()) + 5
             zone.valid_until_utc_s = zone.next_check_utc_s
 
+            print("Zone {} will update at {}".format(zone.id, util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+
 
 inputs = {
     "up": util_button.Input("up", board.BUTTON_UP, button_up_short, None),
@@ -1127,8 +1174,8 @@ init_disp_clock()
 init_disp_nitelite()
 
 while True:
-    now_s = time.mktime(time.localtime())
-    if now_s >= next_rtc_update_utc_s:
+    utc_now_s = time.mktime(time.localtime())
+    if utc_now_s >= next_rtc_update_utc_s:
         # Time to re-read settings has passed, and we're connected.
         success = update_rtc()
         if success:
@@ -1136,8 +1183,8 @@ while True:
             # can be captured at least once per hour.
             get_config()
 
-    now_s = time.mktime(time.localtime())
-    if (len(zone_info) == 0) and (now_s >= next_config_read_utc_s):
+    utc_now_s = time.mktime(time.localtime())
+    if (len(zone_info) == 0) and (utc_now_s >= next_config_read_utc_s):
         # Get the locations
         get_config()
 
@@ -1165,27 +1212,27 @@ while True:
     util_button.check_buttons(inputs)
 
     if len(zone_info) > 0:
-        now_s = time.mktime(time.localtime())
+        utc_now_s = time.mktime(time.localtime())
         try:
-            if now_s >= next_config_read_utc_s:
+            if utc_now_s >= next_config_read_utc_s:
                 # We already have this from startup, but get it every time so that location updates
                 # can be captured at least once per hour.
                 get_config()
 
             for idx in range(len(zone_info)):
                 zone = zone_info[idx]
-                if zone.valid_until_utc_s < now_s:
+                if zone.valid_until_utc_s < utc_now_s:
                     read_zone(zone, idx == 0)
                     # Update the display after each read. This is fast, and it will update 
                     update_display()
 
-            if now_s >= next_disp_update:
+            if utc_now_s >= next_disp_update:
                 # Update the displayed time.
                 update_time(zone=zone_info[0],
                     show_colon=True
                 )  # Make sure a colon is displayed while updating
 
-            if now_s >= next_aux_zone_time:
+            if utc_now_s >= next_aux_zone_time:
                 # Time to switch to the next zone
                 if len(zone_info) <= len(clock_lines):
                     # Enough clock lines to hold all of the specified timezones without rotating through.
