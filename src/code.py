@@ -9,6 +9,7 @@
 
 import json
 import time
+from zone_info import ZoneInfo
 import board
 import busio
 import displayio
@@ -28,6 +29,7 @@ from adafruit_matrixportal.network import Network
 from adafruit_matrixportal.matrix import Matrix
 from adafruit_matrixportal.matrixportal import MatrixPortal
 import adafruit_requests as requests
+from mode_change import ModeChange
 import util_network
 import util
 import util_button
@@ -46,60 +48,6 @@ class AuxScreenLine():
     def __init__(self, color, text) -> None:
         self.color = color
         self.text = text
-
-
-class ModeChange():
-    def __init__(self, mode, seconds) -> None:
-        self.mode = mode
-        self.utc_seconds = 0
-        self.set_seconds(seconds)
-
-
-    def invalidate(self):
-        self.mode = -1
-
-
-    def isvalid(self):
-        return self.mode != -1
-    
-
-    def passed(self):
-        return time.mktime(time.localtime()) > self.utc_seconds
-    
-    
-    def set_seconds(self, seconds):
-        if seconds > 60 * 60:
-            # More than an hour -> absolute time
-            self.utc_seconds = seconds
-        else:
-            # Relative to current time
-            self.utc_seconds = time.mktime(time.localtime()) + seconds
-
-        log("Will change to {} at {}".format(self.mode, util_time.format_time(time.localtime(self.utc_seconds))))
-
-class ZoneInfo():
-    def __init__(self, config):
-        self.utc_offset_sec = 0
-        self.is_utc = False
-        self.sunrise_utc_s = 0
-        self.sunset_utc_s = 0
-        self.valid_until_utc_s = 0
-        self.dst_start_utc_s = 0
-        self.dst_end_utc_s = 0
-        self.next_check_utc_s = 0
-        self.url = ""
-        # self.is_daytime = False
-
-        if config != None:
-            if ('utc_offset' in config) and (config["utc_offset"] != -999):
-                self.utc_offset_sec = config["utc_offset"] * 60 * 60
-
-            self.tz_abbr = config["tz_abbr"]
-            # self.latitude = config["latitude"]
-            # self.longitude = config["longitude"]
-
-    def is_valid(self):
-        return self.sunrise_utc_s != self.sunset_utc_s
 
 
 class ClockLine():
@@ -236,9 +184,9 @@ clock_lines = []
 seconds_incr = 0
 seconds_rect = None
 warn_rect = None
-zone_info = []
-mode_change = None
-mode_change_temp = None
+zone_info: list[ZoneInfo] = []
+mode_change: ModeChange | None = None
+mode_change_temp: ModeChange | None = None
 last_error = None
 config_read = False
 last_gc_utc_s = 0
@@ -247,19 +195,67 @@ aux_screen_lines = []
 uart = busio.UART(board.TX, board.RX, baudrate=115200)
 # ------------------------------------------------------------------------------------
 
+# Source - https://stackoverflow.com/a
+# Posted by jayvynl
+# Retrieved 2026-01-10, License - CC BY-SA 4.0
 
-def log_exception(message: Exception):
+def fullname(o):
+    try:
+        # if o is a class or function, get module directly
+        module = o.__module__
+    except AttributeError:
+        # then get module from o's class
+        module = o.__class__.__module__
+    try:
+        # if o is a class or function, get name directly
+        name = o.__qualname__
+    except AttributeError:
+        # then get o's class name
+        name = o.__class__.__qualname__
+    # if o is a method of builtin class, then module will be None
+    if module == 'builtins' or module is None:
+        return name
+    return module + '.' + name
+
+
+def log_exception(ex: Exception, message: str = ""):
+    log(f"Exception type: {type(ex)}")
+    log(str(ex))
+
+    if message != "":
+        log(message)
+
+    # Sometimes get a MemoryError during exception handling.  Do a gc first.
+    gc.collect()
     stacktrace = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
     log(stacktrace)
 
 
 def log(message: str, send_serial: bool = True):
     global uart
+    global zone_info
 
-    msg = f"{util_time.format_time(time.localtime())}: {message.replace("\\r\\n", "\n")}"
+    utc_offset_sec: int = 0
+    msg: str
+    
+    # If message is not a string, convert it to a string
+    if isinstance(message, list) or isinstance(message, dict):
+        message = json.dumps(message)        
+    elif not isinstance(message, str):
+        message = str(message)
+        
+    if len(zone_info) > 0:        
+        utc_offset_sec = zone_info[0].utc_offset_sec
+
+    msg = f"{util_time.isoformat_utc(time.localtime(), utc_offset_sec)}"
+        
+    msg = f"{msg}: {message.replace("\\r\\n", "\n")}"
+        
     print(msg)
     if send_serial:
-        data = bytearray(f"{msg}\n")
+        msg = f"{msg}\n"        
+        # Convert msg to a byte array
+        data = msg.encode('utf-8')
         uart.write(data)
 
 
@@ -282,7 +278,7 @@ display = hardware.graphics.display
 # This is used for PyPortal and MagTag.
 # network = hardware.network
 # This is used for Matrix Portal.
-network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
+network: Network = hardware.network #Network(status_neopixel=board.NEOPIXEL, debug=False)
 # --- Drawing setup ---
 COLOR_Black = 0
 COLOR_Red = 1
@@ -331,6 +327,7 @@ def button_dn_short():
 
 def button_up_short():
     global display_mode
+    global mode_change
     global mode_change_temp
     
     if mode_change_temp == None:
@@ -356,6 +353,7 @@ def button_up_short():
 
 def set_mode(new_mode):
     global display_mode
+    global mode_change
     global mode_change_temp
     global aux_screen_lines
     global aux_labels
@@ -413,7 +411,7 @@ def ensure_connected():
         log("connecting")
         set_status("net")
         try:
-            gc_collect()
+            gc.collect()
             network.connect(2)
             log("Connected. IP Address {}".format(network.ip_address))
         except OSError as e:
@@ -572,10 +570,9 @@ def load_locations(loc):
     # TODO: Instead of clearing zone_info, compare with loc, then only update almanac data
     #       if a zone has changed.
     zone_info = []
-    zones = []
     log("found {} locations:".format(len(loc)))
     for idx in range(len(loc)):
-        log(loc[idx])
+        log(json.dumps(loc[idx]))
 
         if idx < len(zone_info):
             zone = zone_info[idx]
@@ -600,8 +597,6 @@ def get_config():
     KEY_NITELITE = 'niteliteFrom'
     KEY_RTC = 'dateTimeUtc'
 
-    feed_valid = False
-
     global next_config_read_utc_s
     global zone_info
     global config_read
@@ -612,6 +607,12 @@ def get_config():
     global nite_lite_label
     global nite_lite_off_label
     global local_label
+    global network
+
+    feed_valid: bool = False
+    feed: str = ""
+    response = None
+    response_str: str
 
     # Only read the config if it's been a minute since the last read and we're connected.
     if ensure_connected():
@@ -629,15 +630,15 @@ def get_config():
 
             try:
                 # Call the config endpoint
-                response = network.fetch_data(secrets[KEY_ENDPOINT])
-                gc_collect()
+                response_str = network.fetch_data(secrets[KEY_ENDPOINT])
+                gc.collect()
 
                 log("got response")
                 # log(response)
-                log("JSON response {} bytes".format(len(response)))
+                log("JSON response {} bytes".format(len(response_str)))
 
                 # Parse the JSON response into a dictionary.
-                response = json.loads(response)
+                response = json.loads(response_str)
 
                 # We don't *need* to read the config until validUntil to get updated 
                 # almanac info.
@@ -648,10 +649,18 @@ def get_config():
                     log("WARNING: Next config read == 0")
                     
                 config_read = True
-                feed_valid = True                
+                feed_valid = True   
+            except ValueError as ex:
+                log_exception(ex, "ValueError in get_config. Will retry")
+
+                if config_read:
+                    # Config read at least once, so we can wait longer.
+                    next_config_read_utc_s = time.mktime(time.localtime()) + 30
+                else:
+                    # Never read the config, so check sooner
+                    next_config_read_utc_s = time.mktime(time.localtime()) + 5             
             except Exception as ex:
-                log_exception(ex)
-                log("An error occured, will retry")
+                log_exception(ex, "An error occured in get_config. Will retry")
 
                 if config_read:
                     # Config read at least once, so we can wait longer.
@@ -678,10 +687,10 @@ def get_config():
                 log("getting feed {}".format(feed)) 
 
                 # Get the feed.
-                response = network.get_io_feed(feed)
+                response_str = network.get_io_feed(feed)
                 log("response in {sec}".format(sec=time.monotonic() - start_time))
 
-                last_update = util_time.parse_datetime(response["updated_at"])
+                last_update = util_time.parse_datetime(response_str["updated_at"])
                 now_utc_s = time.mktime(time.localtime())
                 age_days = (now_utc_s - last_update) / 60 / 60 / 24
                 if (age_days > 5):
@@ -694,9 +703,9 @@ def get_config():
                     log("feed {feed} is {d} days old".format(feed=feed, d=age_days))
 
                 # The value is a JSON string, so we need to parse it.
-                response = json.loads(response['last_value'])
+                response = json.loads(response_str['last_value'])
 
-        if feed_valid:
+        if feed_valid and (response != None):
             if KEY_RTC in response:
                 utc_s = util_time.parse_datetime(response[KEY_RTC])
                 log("setting RTC from config {} -> {}".format(response[KEY_RTC], utc_s))
@@ -735,7 +744,7 @@ def get_config():
             load_locations(locations)
 
 
-def set_nitelite(utc_offset_s):
+def set_nitelite(utc_offset_s: int):
     global aux_screen_lines
     global nite_lite_on_time
     global nite_lite_off_time
@@ -757,11 +766,12 @@ def set_nitelite(utc_offset_s):
 
     # Refresh the mode change
     get_mode_change()
-    log("Will change to {} at {}".format(mode_change.mode, util_time.format_time(time.localtime(mode_change.utc_seconds + utc_offset_s))))
-    if mode_change.mode == DISPLAY_NITELITE:                            
-        set_mode(DISPLAY_CLOCK)
-    else:
-        set_mode(DISPLAY_NITELITE)
+    if mode_change != None:
+        log("Will change to {} at {}".format(mode_change.mode, util_time.isoformat_utc(time.localtime(mode_change.utc_seconds), utc_offset_s)))
+        if mode_change.mode == DISPLAY_NITELITE:                            
+            set_mode(DISPLAY_CLOCK)
+        else:
+            set_mode(DISPLAY_NITELITE)
 
 
 def read_faces(faces):
@@ -810,8 +820,9 @@ def read_urls(urls):
                 zone_info[idx] = zone
             else:
                 log("Zone OK {}".format(url))
-                log("...will update at {} + {} -> {}".format(zone.valid_until_utc_s, zone_info[0].utc_offset_sec, zone.valid_until_utc_s + zone_info[0].utc_offset_sec))
-                log("...will update at {}".format(util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+                utc_offset_sec = zone_info[0].utc_offset_sec
+                log("...will update at {} + {} -> {}".format(zone.valid_until_utc_s, utc_offset_sec, zone.valid_until_utc_s + utc_offset_sec))
+                log("...will update at {}".format(util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), utc_offset_sec)))
         else:
             log("Adding zone {}".format(url))
             # New zone
@@ -825,31 +836,37 @@ def get_mode_change():
     global mode_change
     global nite_lite_on_time
     global nite_lite_off_time
+    global zone_info
 
-    next_change_s = 0
+    utc_offset_sec: int = 0
+    next_change_s: float = 0
     next_mode = DISPLAY_CLOCK
-    now_s = time.mktime(time.localtime())
+    now_utc_s = time.mktime(time.localtime())
     nite_lite_on_s = time.mktime(nite_lite_on_time)
     nite_lite_off_s = time.mktime(nite_lite_off_time)
+    
     if nite_lite_off_s < nite_lite_on_s:
         # Make sure the off time is after the on time.
         nite_lite_off_time = util_time.add_seconds(nite_lite_off_time, 24 * 60 * 60)
         nite_lite_off_s = time.mktime(nite_lite_off_time)
     
-    log("get_mode_change {} : {}..{}".format(util_time.format_time(time.localtime(now_s)), util_time.format_time(nite_lite_on_time), util_time.format_time(nite_lite_off_time)))
+    if len(zone_info) > 0:
+        utc_offset_sec = zone_info[0].utc_offset_sec
+
+    log("get_mode_change {} : {}..{}".format(util_time.isoformat_utc(time.localtime(now_utc_s), utc_offset_sec), util_time.isoformat_utc(nite_lite_on_time, utc_offset_sec), util_time.isoformat_utc(nite_lite_off_time, utc_offset_sec)))
 
     #     on    0:00    off     current     next
     #  1                        clock       nitelite
     #         2                 nitelite    clock
     #                 3         clock       nitelite
-    if now_s < nite_lite_on_s:
+    if now_utc_s < nite_lite_on_s:
         # Case 1
         # Before the nitelite turns on.
         next_change_s = nite_lite_on_s
         next_mode = DISPLAY_NITELITE
         log("case 1")
     else:
-        if now_s < nite_lite_off_s:
+        if now_utc_s < nite_lite_off_s:
             # Case 2
             next_change_s = nite_lite_off_s
             next_mode = DISPLAY_CLOCK
@@ -931,13 +948,14 @@ def gc_collect():
 
 def log_last_error():
     global last_error
+    global network
 
     if last_error != None:
         # Error occurred previously.
         # Write it to the log.
         set_status("api")
         # Network operations take a bit of memory.
-        gc_collect()
+        gc.collect()
 
         network.push_to_io(appconfig["feed_log"], "Error on {}\n{}".format(appconfig["device_name"], last_error))
         # Clear so we don't write it again.
@@ -981,6 +999,8 @@ def set_next_rtc():
     global next_rtc_update_utc_s
     global zone_info
 
+    utc_offset_sec: int = 0
+    
     # Check time again in an hour
     next_rtc_update_utc_s = time.mktime(time.localtime()) + 60 * 60
 
@@ -990,10 +1010,10 @@ def set_next_rtc():
     next_rtc_update_utc_s = next_rtc_update_utc_s - (next_tuple[4] * 60) + 5 * 60
 
     if len(zone_info) > 0:
-        log("next RTC update at {}".format(util_time.format_time(time.localtime(next_rtc_update_utc_s + zone_info[0].utc_offset_sec))))
-    else:
-        log("next RTC update at {} UTC".format(util_time.format_time(time.localtime(next_rtc_update_utc_s))))
+        utc_offset_sec = zone_info[0].utc_offset_sec
         
+    log("next RTC update at {}".format(util_time.isoformat_utc(time.localtime(next_rtc_update_utc_s), utc_offset_sec)))
+
 
 # Sets the RTC
 def set_rtc(time_struct):
@@ -1004,8 +1024,11 @@ def set_rtc(time_struct):
 
 def update_rtc():
     global next_rtc_update_utc_s
+    global zone_info
+    global network
 
     result = False
+    utc_offset_sec: int = 0
 
     if ensure_connected():
         try:
@@ -1020,6 +1043,7 @@ def update_rtc():
             t0 = time.mktime(time.localtime())
             m0 = time.monotonic()
 
+            # Local time is always UTC.
             network.get_local_time("Etc/UTC")
 
             # Values after sync
@@ -1033,14 +1057,20 @@ def update_rtc():
 
             set_next_rtc()
 
+            if len(zone_info) > 0:
+                utc_offset_sec = zone_info[0].utc_offset_sec
+                
             # network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
-            log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update_utc_s))))
+            log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.isoformat_utc(time.localtime(next_rtc_update_utc_s), utc_offset_sec)))
 
             result = True
 
+        except ValueError as ex:
+            log_exception(ex, "ValueError occurred updating RTC")
+
+            next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
         except Exception as ex:
-            log("Error occurred updating RTC")
-            log_exception(ex)
+            log_exception(ex, "Error occurred updating RTC")
 
             next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
     else:
@@ -1052,6 +1082,7 @@ def update_rtc():
 # Updates the time displayed in a block
 def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     global local_label
+    global seconds_rect
 
     # Current UTC time from our clock, in seconds.
     now_utc_s = time.mktime(time.localtime())
@@ -1106,7 +1137,6 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
         warn_rect.x = display.width
 
     # Move the seconds indicator each time.
-    global seconds_rect
     x = round(now[5] * seconds_incr)
     if x != seconds_rect.x:
         seconds_rect.x = x
@@ -1115,7 +1145,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
 # Updates the values in a zone with data read from an API call.
 # zone      The zone to update
 # face      The dictionary from the API call
-def update_zone(zone, face):
+def update_zone(zone: ZoneInfo, face):
     global zone_info
 
     zone.id = face['id']
@@ -1139,26 +1169,32 @@ def update_zone(zone, face):
         zone.valid_until_utc_s = util_time.parse_datetime(face['validUntilUtc'])
         # zone.is_daytime = face['isDaytime']
 
-    log("Zone {} will update at {}".format(zone.id, util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+    log("Zone {} will update at {} ({})".format(zone.id, 
+                                                util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), zone.utc_offset_sec), 
+                                                util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), zone_info[0].utc_offset_sec)))
 
 
 # Reads zone info from an API endpoint
 # zone  The zone to update. Should have a valid url.
-def read_zone(zone, is_primary):
+def read_zone(zone: ZoneInfo, is_primary):
+    global network
+    
+    response_str: str
+    
     if (zone.url != None) and (zone.url != ""):
         if ensure_connected():
             try:
-                log("Reading {}".format(zone.url))
+                log(f"Reading {zone.url}")
                 # Call the config endpoint
-                response = network.fetch_data(zone.url)
-                gc_collect()
+                response_str = network.fetch_data(zone.url)
+                gc.collect()
 
                 log("got response")
                 # log(response)
-                log("JSON response {} bytes".format(len(response)))
+                log(f"JSON response {len(response_str)} bytes")
 
                 # Parse the JSON response into a dictionary.
-                face = json.loads(response)
+                face = json.loads(response_str)
                 # Update the zone values
                 update_zone(zone, face)
 
@@ -1166,18 +1202,17 @@ def read_zone(zone, is_primary):
                     set_nitelite(zone.utc_offset_sec)
 
             except Exception as ex:
-                log("Error occurred updating from {}".format(zone.url))
-                log_exception(ex)
+                log_exception(ex, "Error occurred updating from {}".format(zone.url))
 
                 zone.next_check_utc_s = time.mktime(time.localtime()) + 5
                 zone.valid_until_utc_s = zone.next_check_utc_s
-
         else:
             # Wait a little for the next check.
             zone.next_check_utc_s = time.mktime(time.localtime()) + 5
             zone.valid_until_utc_s = zone.next_check_utc_s
 
-            log("Zone {} will update at {}".format(zone.id, util_time.format_time(time.localtime(zone.valid_until_utc_s + zone_info[0].utc_offset_sec))))
+            utc_offset_sec = zone_info[0].utc_offset_sec
+            log("Zone {} will update at {}".format(zone.id, util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), utc_offset_sec)))
 
 
 inputs = {
@@ -1185,7 +1220,7 @@ inputs = {
     "dn": util_button.Input("dn", board.BUTTON_DOWN, button_dn_short, None)
 }
 
-log("version '{}'".format(sys.version)) 
+log(f"version '{sys.version}'") 
 init_disp_clock()
 init_disp_nitelite()
 
@@ -1266,15 +1301,17 @@ while True:
                 hardware.scroll_text(0.05)
 
         except BrokenPipeError as e:
-            log("BrokenPipeError")
             log_exception(e)
             clock_lines[0].zone_label.text = "bpe"
 
         except ConnectionError as e:
-            log("ConnectionError")
             log_exception(e)
             clock_lines[0].zone_label.text = "c.e"
 
+        except MemoryError as e:
+            log_exception(e)
+            clock_lines[0].zone_label.text = "mem"
+            
         except Exception as ex:
             log("Exception")
 
@@ -1282,9 +1319,9 @@ while True:
             
             # Format as a string. Lots of redundant parameters or you'll get an error.
             last_error = traceback.format_exception(ex, ex, ex.__traceback__)
+            log_exception(ex)
+            log(f"Stack trace type: {type(last_error)}")
             last_error = "\n".join(last_error)
-            # Log it.
-            log(last_error)
             # Clean things up, which will also log the memory state.
             gc_collect()
             # Generic message
