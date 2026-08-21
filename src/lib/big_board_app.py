@@ -52,6 +52,14 @@ NTP_SOCKET_TIMEOUT_S = 5
 # No successful network op in this long -> something's stuck beyond retrying
 # (e.g. a corrupted socket, adafruit_requests#55) -> microcontroller.reset().
 NETWORK_STALL_RELOAD_S = 10 * 60
+
+# Minimum time between ESP32 co-processor hardware resets triggered by a
+# failed network.connect(). update_rtc()/get_config()/read_zone() each call
+# ensure_connected() on their own ~5s failure-retry cadence, so without this
+# throttle a persistently-stuck connect could toggle the ESP32 reset line
+# several times within a few seconds. This is meant to be a rare recovery
+# action, not a per-retry ritual.
+ESP_RESET_MIN_INTERVAL_S = 30
 # ------------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------------
@@ -102,6 +110,9 @@ last_sync_monotonic = 0.0
 next_rtc_nudge_monotonic = 0.0
 # Last successful network op - see NETWORK_STALL_RELOAD_S.
 last_network_success_monotonic = 0.0
+# Last time we hardware-reset the ESP32 co-processor to try to clear a stuck
+# connect/scan state - see ESP_RESET_MIN_INTERVAL_S/ensure_connected().
+last_esp_reset_monotonic = None
 # ------------------------------------------------------------------------------------
 
 
@@ -235,6 +246,40 @@ def set_mode(new_mode):
                 mode_change_temp.invalidate()
 
 
+def _reset_esp_co_processor():
+    # Hardware-resets the ESP32 co-processor (NOT the SAMD51 host) to try to
+    # clear a stuck NINA WiFi scan state (observed as repeated "No such ssid"
+    # connect failures even with the AP in range). microcontroller.reset()
+    # elsewhere in this codebase (note_network_failure()'s stall reset,
+    # code.py's display-init retry reset) only resets the SAMD51 and does NOT
+    # power-cycle the ESP32, so it can't clear this state on its own -
+    # historically only a real power-cycle has. network._wifi.esp is the same
+    # ESP_SPIcontrol object network_sync.py already reaches to build the NTP
+    # SocketPool, so this attribute path is confirmed live.
+    #
+    # Exploratory: the underlying esp32spi/wifimanager libraries are compiled
+    # .mpy with no readable source on this board, so exact post-reset settling
+    # behavior isn't fully verifiable ahead of time - watch serial logs
+    # closely after deploying this.
+    global last_esp_reset_monotonic
+
+    now = time.monotonic()
+    if (last_esp_reset_monotonic is not None) and \
+       (now - last_esp_reset_monotonic < ESP_RESET_MIN_INTERVAL_S):
+        log("ensure_connected: skipping ESP32 reset ({:.0f}s since last, min {}s)".format(
+            now - last_esp_reset_monotonic, ESP_RESET_MIN_INTERVAL_S))
+        return
+
+    log("ensure_connected: hardware-resetting ESP32 co-processor")
+    try:
+        network._wifi.esp.reset()
+        last_esp_reset_monotonic = now
+        time.sleep(0.5)  # give the co-processor a moment before the next connect()
+    except Exception as ex:
+        # The recovery attempt itself must never take down ensure_connected().
+        log("ensure_connected: ESP32 reset attempt failed: {}".format(ex))
+
+
 def ensure_connected():
     global network
 
@@ -249,6 +294,7 @@ def ensure_connected():
         except OSError as e:
             log("OSError in ensure_connected")
             log_exception(e)
+            _reset_esp_co_processor()
         except RuntimeError as e:
             log("RuntimeError in ensure_connected")
             log_exception(e)

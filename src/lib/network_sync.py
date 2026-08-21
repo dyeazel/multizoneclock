@@ -85,35 +85,57 @@ class _BufferedReader:
     # one recv_into() call per byte - byte-at-a-time meant hundreds of individual
     # SPI command round-trips to the ESP32 co-processor for one response, which
     # was both slow and appeared to cause spurious ETIMEDOUT on this hardware.
+    #
+    # Buffers as a list of small pieces, coalescing only when read_until()/
+    # read_exact() actually need to inspect the data, rather than doing
+    # `self._buf += new_data` on every single _fill() - that reallocates and
+    # copies the *entire* buffer accumulated so far on every fill (CircuitPython
+    # bytearrays don't over-allocate spare capacity like CPython's do), which on
+    # a several-fill response was generating enough small growing-copy garbage
+    # to fragment the heap - by the 4th/5th zone fetch in one pass, MemoryError
+    # started hitting even 300-byte allocations despite several KB reported
+    # free by gc.mem_free() (fragmentation, not exhaustion - CircuitPython's
+    # gc.collect() reclaims garbage but never compacts/moves memory).
     def __init__(self, sock, chunk_size=128):
         self._sock = sock
-        self._chunk_size = chunk_size
-        self._buf = bytearray()
+        self._recv_buf = bytearray(chunk_size)  # reused scratch, not reallocated per fill
+        self._pieces = []
+        self._pieces_len = 0
 
     def _fill(self):
-        chunk = bytearray(self._chunk_size)
-        n = self._sock.recv_into(chunk)
+        n = self._sock.recv_into(self._recv_buf)
         if n > 0:
-            self._buf += chunk[:n]
+            self._pieces.append(bytes(self._recv_buf[:n]))
+            self._pieces_len += n
         return n
+
+    def _coalesce(self):
+        if len(self._pieces) > 1:
+            self._pieces = [b"".join(self._pieces)]
+        return self._pieces[0] if self._pieces else b""
+
+    def _consume(self, buf, n):
+        remainder = buf[n:]
+        self._pieces = [remainder] if remainder else []
+        self._pieces_len = len(remainder)
 
     def read_until(self, delimiter):
         while True:
-            # bytearray has no .find() on CircuitPython - convert to bytes first
-            # (same gap as the .endswith()/.split()/.strip() issues found earlier).
-            idx = bytes(self._buf).find(delimiter)
+            buf = self._coalesce()
+            idx = buf.find(delimiter)
             if idx != -1:
                 end = idx + len(delimiter)
-                result = bytes(self._buf[:end])
-                self._buf = self._buf[end:]
+                result = buf[:end]
+                self._consume(buf, end)
                 return result
             self._fill()
 
     def read_exact(self, n):
-        while len(self._buf) < n:
+        while self._pieces_len < n:
             self._fill()
-        result = bytes(self._buf[:n])
-        self._buf = self._buf[n:]
+        buf = self._coalesce()
+        result = buf[:n]
+        self._consume(buf, n)
         return result
 
     def read_until_closed(self):
@@ -122,8 +144,9 @@ class _BufferedReader:
                 pass
         except OSError:
             pass
-        result = bytes(self._buf)
-        self._buf = bytearray()
+        result = self._coalesce()
+        self._pieces = []
+        self._pieces_len = 0
         return result
 
 
