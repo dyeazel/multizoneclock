@@ -16,6 +16,7 @@ import displayio
 import gc
 import terminalio
 import traceback
+import microcontroller
 import rtc
 import sys
 from adafruit_display_shapes.rect import Rect
@@ -26,11 +27,8 @@ from adafruit_bitmap_font import bitmap_font
 #from adafruit_pyportal import PyPortal
 # This is used for Matrix Portal.
 from adafruit_matrixportal.network import Network
-from adafruit_matrixportal.matrix import Matrix
 from adafruit_matrixportal.matrixportal import MatrixPortal
-import adafruit_requests as requests
 from mode_change import ModeChange
-import util_network
 import util
 import util_button
 import util_time
@@ -213,6 +211,9 @@ drift_baseline_set = False
 last_sync_utc_s = 0.0
 last_sync_monotonic = 0.0
 next_rtc_nudge_monotonic = 0.0
+# Tracks the last time any network operation succeeded, so a permanently stuck
+# connection (see NETWORK_STALL_RELOAD_S above) can be detected and recovered from.
+last_network_success_monotonic = time.monotonic()
 # ------------------------------------------------------------------------------------
 
 # Source - https://stackoverflow.com/a
@@ -247,8 +248,12 @@ def log_exception(ex: Exception, message: str = ""):
 
     # Sometimes get a MemoryError during exception handling.  Do a gc first.
     gc.collect()
-    stacktrace = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
-    log(stacktrace)
+    try:
+        stacktrace = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
+        log(stacktrace)
+    except Exception as format_ex:
+        # Formatting/logging the traceback must never itself be fatal.
+        log("log_exception: failed to format traceback: {}".format(format_ex))
 
 
 def log(message: str, send_serial: bool = True):
@@ -273,10 +278,14 @@ def log(message: str, send_serial: bool = True):
         
     print(msg)
     if send_serial:
-        msg = f"{msg}\n"        
+        msg = f"{msg}\n"
         # Convert msg to a byte array
         data = msg.encode('utf-8')
-        uart.write(data)
+        try:
+            uart.write(data)
+        except Exception as uart_ex:
+            # A failing UART write must never itself be fatal.
+            print("log: uart.write failed: {}".format(uart_ex))
 
 
 # Get wifi details and more from a secrets.py file
@@ -287,6 +296,20 @@ except ImportError:
     raise
 
 # --- Display setup ---
+# The matrix framebuffer needs a large contiguous allocation; collect first so
+# nothing left over from the imports above is fragmenting the heap for it.
+#
+# NOTE (2026-08): this line has thrown MemoryError ("Failed to allocate RGBMatrix
+# buffer" / "memory allocation failed, allocating 4096 bytes") a couple of times.
+# Initial theory was that it's specific to a *soft* reset (Ctrl-D / supervisor.reload()
+# / USB auto-reload) - rgbmatrix is documented to not fully release RAM across those
+# (circuitpython issue #3499), unlike a real microcontroller.reset(), which is why the
+# automated stall-recovery below uses the latter. But a soft reset has also come up
+# clean with 55840 bytes free right here, so that theory doesn't fully hold up - this
+# still needs to be pinned down. The gc.mem_free() log below is there to catch the
+# actual free-memory number next time it happens, hard or soft reset.
+gc.collect()
+log("free mem before display init: {} bytes".format(gc.mem_free()))
 # This is used for Matrix Portal.
 hardware = MatrixPortal(status_neopixel=board.NEOPIXEL)
 # This is used for PyPortal.
@@ -439,6 +462,9 @@ def ensure_connected():
             log_exception(e)
         except RuntimeError as e:
             log("RuntimeError in ensure_connected")
+            log_exception(e)
+        except ConnectionError as e:
+            log("ConnectionError in ensure_connected")
             log_exception(e)
 
     if network.is_connected:
@@ -611,6 +637,27 @@ def load_locations(loc):
 
 
 def get_config():
+    global next_config_read_utc_s 
+
+    try:
+        _get_config_impl()
+        if network.is_connected:
+            # _get_config_impl() is a no-op (no exception, nothing fetched) when
+            # we're not connected, so only count this as a success if we are -
+            # otherwise a persistently-down connection would keep resetting the
+            # stall timer below without any network activity ever happening.
+            note_network_success()
+    except Exception as ex:
+        # Nothing in _get_config_impl's body outside the endpoint-fetch branch is
+        # protected (e.g. the feed branch, and the response['faces']/['faceUrls']
+        # lookups), so a malformed/truncated response - more likely on weak WiFi -
+        # would otherwise crash the whole program here uncaught.
+        log_exception(ex, "Error in get_config. Will retry")
+        next_config_read_utc_s = time.mktime(time.localtime()) + 5
+        note_network_failure()
+
+
+def _get_config_impl():
     KEY_ENDPOINT = "config_endpoint"
     KEY_FEED = "config_feed"
     KEY_LOCAL_LABEL = 'local_label'
@@ -1014,6 +1061,24 @@ def update_ip_address(ip_address):
     line[2].text = " .{}.{}".format(parts[2], parts[3])
 
 
+# Call whenever a network operation (RTC sync, config read, or zone read) succeeds
+# or fails, so a permanently stuck connection can be detected and recovered from.
+# See NETWORK_STALL_RELOAD_S and the reload check in the main loop.
+def note_network_success():
+    global last_network_success_monotonic
+    last_network_success_monotonic = time.monotonic()
+
+
+def note_network_failure():
+    if time.monotonic() - last_network_success_monotonic > NETWORK_STALL_RELOAD_S:
+        log("No successful network activity in over {} minutes. Resetting to recover.".format(NETWORK_STALL_RELOAD_S // 60))
+        # Give the UART write above a moment to actually go out before we reset.
+        time.sleep(0.5)
+        # A real hardware reset (not supervisor.reload()) - see the comment on
+        # NETWORK_STALL_RELOAD_S above for why.
+        microcontroller.reset()
+
+
 # Applies an authoritative UTC time from a network sync (update_rtc()'s
 # get_local_time(), or get_config()'s dateTimeUtc) to the hardware RTC, and updates
 # the drift-compensation estimate (in ppm) used by nudge_rtc_for_drift() to keep the
@@ -1134,17 +1199,21 @@ def update_rtc():
             log("lag: {lag}, drift: {drift} ppm, next clock update at {nextcheck}".format(lag=lag, drift=drift_ppm, nextcheck=util_time.isoformat_utc(time.localtime(next_rtc_update_utc_s), utc_offset_sec)))
 
             result = True
+            note_network_success()
 
         except ValueError as ex:
             log_exception(ex, "ValueError occurred updating RTC")
 
             next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
+            note_network_failure()
         except Exception as ex:
             log_exception(ex, "Error occurred updating RTC")
 
             next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
+            note_network_failure()
     else:
         next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
+        note_network_failure()
 
     return result
 
@@ -1271,11 +1340,14 @@ def read_zone(zone: ZoneInfo, is_primary):
                 if is_primary:
                     set_nitelite(zone.utc_offset_sec)
 
+                note_network_success()
+
             except Exception as ex:
                 log_exception(ex, "Error occurred updating from {}".format(zone.url))
 
                 zone.next_check_utc_s = time.mktime(time.localtime()) + 5
                 zone.valid_until_utc_s = zone.next_check_utc_s
+                note_network_failure()
         else:
             # Wait a little for the next check.
             zone.next_check_utc_s = time.mktime(time.localtime()) + 5
@@ -1283,6 +1355,7 @@ def read_zone(zone: ZoneInfo, is_primary):
 
             utc_offset_sec = zone_info[0].utc_offset_sec
             log("Zone {} will update at {}".format(zone.id, util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), utc_offset_sec)))
+            note_network_failure()
 
 
 inputs = {
