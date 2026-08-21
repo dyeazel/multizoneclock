@@ -159,6 +159,20 @@ DISPLAY_CLOCK = 0
 DISPLAY_NITELITE = 1
 DISPLAY_NITELITE_INFO = 2
 DISPLAY_NET_INFO = 3
+
+# Guard against noisy drift estimates from syncs too close together.
+MIN_DRIFT_INTERVAL_S = 300
+# How often to nudge the RTC toward the drift-corrected estimate between syncs.
+RTC_NUDGE_INTERVAL_S = 60
+
+# If no network operation (RTC sync, config read, or zone read) has succeeded in this
+# long, something is stuck in a way retrying alone won't fix (e.g. a corrupted socket
+# left over from a malformed/interrupted HTTP response - see adafruit_requests issue
+# https://github.com/adafruit/Adafruit_CircuitPython_Requests/issues/55, where a
+# reload is the only thing that clears it). Do a microcontroller.reset() to recover -
+# a real hardware reset, not supervisor.reload() (soft reset). See the note by the
+# gc.mem_free() log below for why a real reset is used here.
+NETWORK_STALL_RELOAD_S = 10 * 60
 # ------------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------------
@@ -193,6 +207,12 @@ last_gc_utc_s = 0
 local_label = 'LCL'
 aux_screen_lines = []
 uart = busio.UART(board.TX, board.RX, baudrate=115200)
+# Clock drift compensation state (see apply_synced_time/nudge_rtc_for_drift).
+drift_ppm = 0.0
+drift_baseline_set = False
+last_sync_utc_s = 0.0
+last_sync_monotonic = 0.0
+next_rtc_nudge_monotonic = 0.0
 # ------------------------------------------------------------------------------------
 
 # Source - https://stackoverflow.com/a
@@ -994,6 +1014,59 @@ def update_ip_address(ip_address):
     line[2].text = " .{}.{}".format(parts[2], parts[3])
 
 
+# Applies an authoritative UTC time from a network sync (update_rtc()'s
+# get_local_time(), or get_config()'s dateTimeUtc) to the hardware RTC, and updates
+# the drift-compensation estimate (in ppm) used by nudge_rtc_for_drift() to keep the
+# RTC close to correct between syncs, which can be an hour or more apart - or much
+# longer if the network is having trouble.
+def apply_synced_time(utc_s):
+    global drift_ppm
+    global drift_baseline_set
+    global last_sync_utc_s
+    global last_sync_monotonic
+    global next_rtc_nudge_monotonic
+
+    now_monotonic = time.monotonic()
+
+    if drift_baseline_set:
+        device_elapsed_s = now_monotonic - last_sync_monotonic
+        actual_elapsed_s = utc_s - last_sync_utc_s
+        if (actual_elapsed_s > MIN_DRIFT_INTERVAL_S) and (device_elapsed_s > 1.0):
+            drift_ppm = (actual_elapsed_s - device_elapsed_s) / device_elapsed_s * 1e6
+            log("drift: {ppm:.2f} ppm ({secs:.2f}s over {elapsed:.0f}s)".format(
+                ppm=drift_ppm, secs=actual_elapsed_s - device_elapsed_s, elapsed=device_elapsed_s))
+
+    r = rtc.RTC()
+    r.datetime = time.localtime(utc_s)
+
+    last_sync_utc_s = utc_s
+    last_sync_monotonic = now_monotonic
+    drift_baseline_set = True
+    next_rtc_nudge_monotonic = now_monotonic + RTC_NUDGE_INTERVAL_S
+
+
+# Nudges the RTC toward the drift-compensated estimate of the current time, using
+# the ppm rate learned in apply_synced_time(). Self-throttles to RTC_NUDGE_INTERVAL_S,
+# so it's safe to call every iteration of the main loop.
+def nudge_rtc_for_drift():
+    global next_rtc_nudge_monotonic
+
+    if not drift_baseline_set or (drift_ppm == 0):
+        return
+
+    now_monotonic = time.monotonic()
+    if now_monotonic < next_rtc_nudge_monotonic:
+        return
+
+    device_elapsed_s = now_monotonic - last_sync_monotonic
+    estimated_utc_s = last_sync_utc_s + device_elapsed_s * (1.0 + drift_ppm / 1e6)
+
+    r = rtc.RTC()
+    r.datetime = time.localtime(round(estimated_utc_s))
+
+    next_rtc_nudge_monotonic = now_monotonic + RTC_NUDGE_INTERVAL_S
+
+
 # Sets the next time the RTC should be checked.
 def set_next_rtc():
     global next_rtc_update_utc_s
@@ -1017,8 +1090,7 @@ def set_next_rtc():
 
 # Sets the RTC
 def set_rtc(time_struct):
-    r = rtc.RTC()
-    r.datetime = time_struct
+    apply_synced_time(time.mktime(time_struct))
     set_next_rtc()
 
 
@@ -1039,29 +1111,27 @@ def update_rtc():
             log(msg)
             set_status("RTC")
 
-            # Values before sync
-            t0 = time.mktime(time.localtime())
             m0 = time.monotonic()
 
-            # Local time is always UTC.
+            # Local time is always UTC. This sets the RTC directly (inside the
+            # library), so read it back below to get the synced value.
             network.get_local_time("Etc/UTC")
 
-            # Values after sync
-            t1 = time.mktime(time.localtime())
             m1 = time.monotonic()
-            
-            # Time required to set the clock, in seconds.
+            # Time required to set the clock, in seconds. Kept as a latency
+            # diagnostic; not used in the drift estimate, which compares
+            # against monotonic() timestamps taken at each sync instead.
             lag = m1 - m0
-            # Clock drift, in seconds.
-            drift = (t1 - t0) - lag
+
+            t1 = time.mktime(time.localtime())
+            apply_synced_time(t1)
 
             set_next_rtc()
 
             if len(zone_info) > 0:
                 utc_offset_sec = zone_info[0].utc_offset_sec
-                
-            # network.push_to_io(appconfig["feed_log"], "{name} drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(name=appconfig["device_name"], drift=drift, lag=lag, nextcheck=util_time.format_time(time.localtime(next_rtc_update))))
-            log("drift: {drift}, lag: {lag} next clock update at {nextcheck}".format(drift=drift, lag=lag, nextcheck=util_time.isoformat_utc(time.localtime(next_rtc_update_utc_s), utc_offset_sec)))
+
+            log("lag: {lag}, drift: {drift} ppm, next clock update at {nextcheck}".format(lag=lag, drift=drift_ppm, nextcheck=util_time.isoformat_utc(time.localtime(next_rtc_update_utc_s), utc_offset_sec)))
 
             result = True
 
@@ -1225,6 +1295,9 @@ init_disp_clock()
 init_disp_nitelite()
 
 while True:
+    # Self-throttled to RTC_NUDGE_INTERVAL_S internally.
+    nudge_rtc_for_drift()
+
     utc_now_s = time.mktime(time.localtime())
     if utc_now_s >= next_rtc_update_utc_s:
         # Time to re-read settings has passed, and we're connected.
