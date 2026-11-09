@@ -556,18 +556,22 @@ def gc_collect():
 
 def log_last_error():
     global last_error
-    global network
 
     if last_error != None:
-        # Error occurred previously.
-        # Write it to the log.
+        # Error occurred previously: send it to device-api's device log. Kept
+        # for the next try if that fails. Never raises - this runs just before
+        # the NTP sync, which a failed log post mustn't stop.
         set_status("api")
         # Network operations take a bit of memory.
         gc.collect()
-
-        network.push_to_io(appconfig["feed_log"], "Error on {}\n{}".format(appconfig["device_name"], last_error))
-        # Clear so we don't write it again.
-        last_error = None
+        try:
+            import network_sync
+            if network_sync.post_log("Error on {}\n{}".format(appconfig["device_name"], last_error)):
+                last_error = None
+            else:
+                log("error not sent to device-api, will retry")
+        except Exception as ex:
+            log_exception(ex, "posting the error to device-api failed, will retry")
 
 
 # Updates the display

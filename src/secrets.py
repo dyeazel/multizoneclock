@@ -7,8 +7,9 @@ secrets = {
     'ssid' : 'my_wifi_ssid',
     'password' : 'my_wifi_password',
     'timezone' : "America/Chicago", # http://worldtimeapi.org/timezones
-    'aio_username': "my_adafruit_io_username",
-    'aio_key': "my_adafruit_io_key"
-    # 'config_endpoint': 'https://sample.endpoint.com/api/endpoint',
-    'config_feed': 'my_adafruit_io_feed'
+    # device-api (https://api.yeazel.net): clock data, and where errors are logged.
+    # The key comes from registering this board with an invite code.
+    'device_api_url': 'https://api.yeazel.net',
+    'device_api_key': '<device_id>.<secret>',
+    'clock_profile': '<profile id>',
 }

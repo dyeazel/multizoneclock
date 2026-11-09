@@ -166,17 +166,21 @@ class _ConfigReader:
         self.zones.append(zone)
 
 
-# Adds a value to an Adafruit IO feed (the error log), with the account in
-# secrets.py. Replaces MatrixPortal's push_to_io(), which needed adafruit_io
-# and adafruit_requests loaded (see portal_lite.py).
-def push_to_io(feed_key, value):
+# Sends text (an error's traceback) to device-api's device log, which the admin
+# site shows under this board. Plain text, not JSON, so the traceback isn't
+# copied again. Returns True once it's stored; False if device-api isn't set up
+# or is in its skip window, or the post failed - the caller keeps the text and
+# tries again later. A failure doesn't start the skip window: a lost log line
+# isn't worth suspending config reads for.
+def post_log(text, level="error"):
+    if not _device_api_usable():
+        return False
     status, _, _, _ = _get_http_client().http_get(
-        _get_ntp_socketpool(),
-        "https://io.adafruit.com/api/v2/{}/feeds/{}/data".format(app.secrets["aio_username"], feed_key),
-        ("X-AIO-Key: " + app.secrets["aio_key"], "Content-Type: application/json"),
-        app.network._wifi.esp.TLS_MODE, lambda line: None, "POST", json.dumps({"value": value}))
-    if status not in (200, 201):
-        raise OSError("Adafruit IO HTTP {}".format(status))
+        _get_ntp_socketpool(), app.secrets["device_api_url"] + "/api/v1/devices/log?level=" + level,
+        ("X-Device-Key: " + app.secrets["device_api_key"], "X-Fw: " + FW_VERSION,
+         "Content-Type: text/plain; charset=utf-8"),
+        app.network._wifi.esp.TLS_MODE, lambda line: None, "POST", text)
+    return 200 <= status < 300
 
 
 def _get_config_impl():

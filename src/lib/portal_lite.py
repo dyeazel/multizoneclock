@@ -14,7 +14,8 @@
 #
 # The attribute names match what big_board_app.py/network_sync.py already
 # read from MatrixPortal: portal.display, portal.network.is_connected,
-# .ip_address, .connect(max_attempts), ._wifi.esp and .push_to_io().
+# .ip_address, .connect(max_attempts) and ._wifi.esp. Errors go to device-api's
+# device log (network_sync.post_log()) instead of MatrixPortal's push_to_io().
 
 import board
 import busio
@@ -71,12 +72,6 @@ class Network:
                 attempt += 1
                 time.sleep(3)
         self._status((0, 0, 0))
-
-    # Adds a value to an Adafruit IO feed (used for the error log). Done by
-    # network_sync.py with the same HTTP client as the clock's other fetches.
-    def push_to_io(self, feed_key, data):
-        import network_sync
-        network_sync.push_to_io(feed_key, data)
 
 
 class Portal:
