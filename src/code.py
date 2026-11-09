@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # Big Board - bootstrap. Everything not needed to get the display up is deferred
-# to big_board_app.py, imported only after MatrixPortal() succeeds - CircuitPython
+# to big_board_app.py, imported only after Portal() (portal_lite.py) succeeds - CircuitPython
 # compiles a whole module (every function's bytecode, even ones called later)
 # before executing any of it, so keeping this file small keeps that compile cost
 # off the critical path. See TROUBLESHOOTING.md in the repo root for the full
@@ -14,8 +14,9 @@ import board
 import busio
 import gc
 import microcontroller
-import struct
-from adafruit_matrixportal.matrixportal import MatrixPortal
+import supervisor
+import sys
+from portal_lite import Portal
 import util_time
 
 uart = busio.UART(board.TX, board.RX, baudrate=115200)
@@ -42,14 +43,17 @@ def log(message, send_serial=True):
 
 
 # ------------------------------------------------------------------------------------
-# --    NVM - survives resets/power cycles, unlike RAM. Display-init failure count
-# --    and learned clock drift rate.
+# --    NVM - survives resets/power cycles, unlike RAM. Display-init failure count.
+# --    (Clock drift used to be persisted here too - removed. A hang between two
+# --    normal ~hourly syncs could occasionally produce a wildly wrong drift value,
+# --    which then got written to NVM and silently poisoned every future boot until
+# --    someone noticed. Drift now always starts at 0 and is re-estimated quickly
+# --    after each boot instead - see BOOT_DRIFT_CHECK_OFFSETS_S in big_board_app.py.)
 # ------------------------------------------------------------------------------------
 NVM_MAGIC = 0xA5
 NVM_OFFSET_MAGIC = 0
 NVM_OFFSET_DISPLAY_FAIL_COUNT = 1
-NVM_OFFSET_DRIFT_PPM = 2  # 4 bytes, struct format '<f'
-NVM_SIZE_NEEDED = 6
+NVM_SIZE_NEEDED = 2
 
 # Falls back to behaving as if there's no persisted state if nvm is unavailable/small.
 _nvm_ok = (microcontroller.nvm is not None) and (len(microcontroller.nvm) >= NVM_SIZE_NEEDED)
@@ -60,7 +64,6 @@ def _nvm_init_if_needed():
         # First boot ever - nvm contents are otherwise undefined.
         microcontroller.nvm[NVM_OFFSET_MAGIC] = NVM_MAGIC
         microcontroller.nvm[NVM_OFFSET_DISPLAY_FAIL_COUNT] = 0
-        microcontroller.nvm[NVM_OFFSET_DRIFT_PPM:NVM_OFFSET_DRIFT_PPM + 4] = struct.pack("<f", 0.0)
 
 
 def get_display_init_failure_count():
@@ -75,24 +78,6 @@ def set_display_init_failure_count(value):
         microcontroller.nvm[NVM_OFFSET_DISPLAY_FAIL_COUNT] = value
 
 
-def get_saved_drift_ppm():
-    if not _nvm_ok:
-        return 0.0
-    _nvm_init_if_needed()
-    raw = bytes(microcontroller.nvm[NVM_OFFSET_DRIFT_PPM:NVM_OFFSET_DRIFT_PPM + 4])
-    return struct.unpack("<f", raw)[0]
-
-
-def set_saved_drift_ppm(value):
-    if _nvm_ok:
-        microcontroller.nvm[NVM_OFFSET_DRIFT_PPM:NVM_OFFSET_DRIFT_PPM + 4] = struct.pack("<f", value)
-
-
-# Start from the last learned drift rate instead of 0 so corrections can apply
-# immediately after boot.
-drift_ppm = get_saved_drift_ppm()
-log("loaded saved drift: {:.2f} ppm".format(drift_ppm))
-
 # --- Display setup ---
 # Collect first so imports above don't fragment the heap for the matrix's large
 # contiguous framebuffer allocation, which intermittently throws MemoryError here.
@@ -103,7 +88,7 @@ log("free mem before display init: {} bytes".format(gc.mem_free()))
 
 hardware = None
 try:
-    hardware = MatrixPortal(status_neopixel=board.NEOPIXEL)
+    hardware = Portal()
     set_display_init_failure_count(0)  # success - clear the count for next time
 except MemoryError as ex:
     failure_count = get_display_init_failure_count() + 1
@@ -124,5 +109,36 @@ gc.collect()
 log("display init OK, free mem: {} bytes".format(gc.mem_free()))
 
 # Deferred so its (much larger) compile cost lands after the critical allocation above.
-import big_board_app
-big_board_app.run(hardware, uart, drift_ppm, set_saved_drift_ppm)
+# run() normally never returns. If anything escapes it (or the import itself runs
+# out of memory), restart instead of leaving a frozen clock. Exception (not
+# BaseException) so Ctrl-C still reaches the REPL.
+#
+# This is a function on purpose: at module level, `except ... as ex` stores ex in
+# this module's globals dict, which can need to grow - with the heap exhausted
+# that raised a fresh MemoryError right at the except line, and the clock stopped
+# at "Code done running". A function's locals live on the stack instead.
+def _run_app():
+    try:
+        import big_board_app
+        big_board_app.run(hardware, uart)
+    except Exception as ex:
+        # The heap is usually exhausted by now, so even the message can fail:
+        # nothing here may stop the restart below. Drop the app's modules first
+        # so the message (and the reload) have some room.
+        big_board_app = None
+        try:
+            for name in ("big_board_app", "network_sync", "http_client", "zone_upstream"):
+                sys.modules.pop(name, None)
+            gc.collect()
+            log("Fatal error, restarting in 10 s: {}: {}".format(type(ex), ex))
+        except Exception:
+            pass
+    try:
+        time.sleep(10)
+        supervisor.reload()
+    except MemoryError:
+        # A soft reload still needs a little heap; a hard reset doesn't.
+        microcontroller.reset()
+
+
+_run_app()

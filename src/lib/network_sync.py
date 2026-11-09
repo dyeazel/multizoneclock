@@ -12,6 +12,7 @@
 import json
 import time
 import gc
+import sys
 from zone_info import ZoneInfo
 from mode_change import ModeChange
 from appconfig import appconfig
@@ -21,161 +22,35 @@ import util_time
 import big_board_app as app
 
 
-# Minimal raw-socket HTTP GET, used in place of network.fetch_data() for the
-# config/zone JSON fetches below. adafruit_requests' call chain (get -> request ->
-# Response.__init__ -> _parse_headers -> _readto -> _recv_into -> socket layers)
-# nests deep enough to hit this board's fixed-size pystack limit ("pystack
-# exhausted"), and CIRCUITPY_PYSTACK_SIZE in settings.toml isn't honored on this
-# CircuitPython 8.0.3 build. This bypasses that whole chain with ~3 levels of
-# nesting instead. Opens a fresh socket per call (no session/connection reuse),
-# which also sidesteps the adafruit_requests#55 socket-desync bug found earlier -
-# that bug was about corrupted state carrying over into the NEXT unrelated
-# request on a *reused* socket; a fresh socket every time can't carry that over.
-def _http_get_json(url):
-    # This board's heap is persistently tight; collect right before the fetch so
-    # the read has as much contiguous room as possible.
-    gc.collect()
-
-    if not url.startswith("http://"):
-        raise ValueError("Only http:// URLs are supported (no TLS): {}".format(url))
-
-    rest = url[len("http://"):]
-    slash_idx = rest.find("/")
-    host_port, path = (rest, "/") if slash_idx == -1 else (rest[:slash_idx], rest[slash_idx:])
-    if ":" in host_port:
-        host, port = host_port.split(":", 1)
-        port = int(port)
-    else:
-        host, port = host_port, 80
-
-    pool = _get_ntp_socketpool()  # generic pool, already wraps the esp32 interface
-    sockaddr = pool.getaddrinfo(host, port)[0][4]
-
-    # `with` (not a plain try/finally) matters here: Socket.__exit__ waits for the
-    # socket to actually reach SOCKET_CLOSED before returning, not just sending the
-    # close command - without that wait, back-to-back calls (read_zone() runs this
-    # in a loop over multiple zones) could race the ESP32's limited socket slots.
-    with pool.socket(pool.AF_INET, pool.SOCK_STREAM) as sock:
-        sock.settimeout(10)
-        sock.connect(sockaddr)
-        request = "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n".format(path, host)
-        sock.send(request.encode("utf-8"))
-
-        reader = _BufferedReader(sock)
-        headers_lower = reader.read_until(b"\r\n\r\n").decode("utf-8").lower()
-
-        content_length = None
-        chunked = "transfer-encoding: chunked" in headers_lower
-        for line in headers_lower.split("\r\n"):
-            if line.startswith("content-length:"):
-                content_length = int(line.split(":", 1)[1].strip())
-
-        if chunked:
-            body = _read_chunked(reader)
-        elif content_length is not None:
-            body = reader.read_exact(content_length)
-        else:
-            body = reader.read_until_closed()
-
-    return body.decode("utf-8")
+# The HTTP client used in place of network.fetch_data() for the config/zone
+# JSON fetches below lives in http_client.py, imported lazily here - see that
+# file's top-of-file comment for why (its own growth this session was enough
+# on its own to push this module's compile cost over the edge into
+# MemoryError at `import network_sync`).
+_http_client = None
 
 
-class _BufferedReader:
-    # Reads in chunks and scans the accumulated buffer for delimiters, rather than
-    # one recv_into() call per byte - byte-at-a-time meant hundreds of individual
-    # SPI command round-trips to the ESP32 co-processor for one response, which
-    # was both slow and appeared to cause spurious ETIMEDOUT on this hardware.
-    #
-    # Buffers as a list of small pieces, coalescing only when read_until()/
-    # read_exact() actually need to inspect the data, rather than doing
-    # `self._buf += new_data` on every single _fill() - that reallocates and
-    # copies the *entire* buffer accumulated so far on every fill (CircuitPython
-    # bytearrays don't over-allocate spare capacity like CPython's do), which on
-    # a several-fill response was generating enough small growing-copy garbage
-    # to fragment the heap - by the 4th/5th zone fetch in one pass, MemoryError
-    # started hitting even 300-byte allocations despite several KB reported
-    # free by gc.mem_free() (fragmentation, not exhaustion - CircuitPython's
-    # gc.collect() reclaims garbage but never compacts/moves memory).
-    def __init__(self, sock, chunk_size=128):
-        self._sock = sock
-        self._recv_buf = bytearray(chunk_size)  # reused scratch, not reallocated per fill
-        self._pieces = []
-        self._pieces_len = 0
-
-    def _fill(self):
-        n = self._sock.recv_into(self._recv_buf)
-        if n > 0:
-            self._pieces.append(bytes(self._recv_buf[:n]))
-            self._pieces_len += n
-        return n
-
-    def _coalesce(self):
-        if len(self._pieces) > 1:
-            self._pieces = [b"".join(self._pieces)]
-        return self._pieces[0] if self._pieces else b""
-
-    def _consume(self, buf, n):
-        remainder = buf[n:]
-        self._pieces = [remainder] if remainder else []
-        self._pieces_len = len(remainder)
-
-    def read_until(self, delimiter):
-        while True:
-            buf = self._coalesce()
-            idx = buf.find(delimiter)
-            if idx != -1:
-                end = idx + len(delimiter)
-                result = buf[:end]
-                self._consume(buf, end)
-                return result
-            self._fill()
-
-    def read_exact(self, n):
-        while self._pieces_len < n:
-            self._fill()
-        buf = self._coalesce()
-        result = buf[:n]
-        self._consume(buf, n)
-        return result
-
-    def read_until_closed(self):
-        try:
-            while self._fill() > 0:
-                pass
-        except OSError:
-            pass
-        result = self._coalesce()
-        self._pieces = []
-        self._pieces_len = 0
-        return result
-
-
-def _read_chunked(reader):
-    # Collected as a list and joined once at the end, rather than `result +=
-    # chunk` in the loop - on this heap, repeatedly reallocating/copying a
-    # growing buffer for every chunk is exactly the kind of compounding cost
-    # that was tipping a already-tight memory budget over the edge.
-    chunks = []
-    while True:
-        # read_until includes the trailing delimiter itself - drop it, then do any
-        # string work in decoded str land (str methods are fully supported, unlike
-        # some bytearray/bytes methods on CircuitPython).
-        raw_line = reader.read_until(b"\r\n")[:-2]
-        size_str = raw_line.decode("utf-8").split(";")[0]
-        size = int(size_str, 16)
-        if size == 0:
-            # The last-chunk line just consumed above ("0\r\n") already accounts for
-            # one CRLF of the spec's "last-chunk CRLF, trailer-part, CRLF" tail. With
-            # no trailer headers (this server sends none), only one more bare CRLF
-            # remains on the wire - waiting for "\r\n\r\n" here blocked forever (the
-            # server closes the socket after sending just the "\r\n"), which is what
-            # was causing the ETIMEDOUT on nearly every fetch.
-            reader.read_until(b"\r\n")
-            break
-        chunks.append(reader.read_exact(size))
-        reader.read_until(b"\r\n")  # chunk's trailing CRLF
+def _get_http_client():
+    global _http_client
+    if _http_client is None:
+        # Confirmed by testing: if this import itself fails with MemoryError
+        # partway through compiling http_client.py, CircuitPython (unlike
+        # CPython, which evicts a module that fails during import) leaves a
+        # permanently broken, half-initialized module cached in sys.modules -
+        # every later call here would then silently get that same broken
+        # module back forever (AttributeError: no attribute 'http_get_json'
+        # on every use) instead of ever actually retrying the import. Evict
+        # it on failure so the next call gets a clean attempt, and collect
+        # first to maximize the odds this attempt succeeds at all.
         gc.collect()
-    return b"".join(chunks)
+        try:
+            import http_client
+        except MemoryError:
+            import sys
+            sys.modules.pop("http_client", None)
+            raise
+        _http_client = http_client
+    return _http_client
 
 
 def load_locations(loc):
@@ -199,130 +74,187 @@ def load_locations(loc):
 
 def get_config():
     try:
-        _get_config_impl()
-        if app.network.is_connected:
+        success = _get_config_impl()
+        if success and app.network.is_connected:
             # _get_config_impl() is a no-op (no exception, nothing fetched) when
             # we're not connected, so only count this as a success if we are.
             app.note_network_success()
     except Exception as ex:
         app.log_exception(ex, "Error in get_config. Will retry")
         app.next_config_read_utc_s = time.mktime(time.localtime()) + 5
-        app.note_network_failure()
+        app.note_network_failure(isinstance(ex, MemoryError))
+
+
+# Sent as X-Fw on device-api calls, so its admin pages show what each board runs.
+FW_VERSION = "big-board 2026.11"
+# device-api's config reply says when to ask again (poll_s); kept within these.
+CONFIG_POLL_MIN_S = 60
+CONFIG_POLL_MAX_S = 60 * 60
+# How long to leave device-api alone after it fails (unless it sends Retry-After).
+DEVICE_API_SKIP_S = 10 * 60
+
+
+def _now_s():
+    return time.mktime(time.localtime())
+
+
+# True when this board has device-api settings and device-api isn't in the
+# skip window after a failure.
+def _device_api_usable():
+    return ("device_api_url" in app.secrets) and ("device_api_key" in app.secrets) \
+        and (_now_s() >= app.device_api_skip_until_utc_s)
+
+
+# GET a device-api text (fmt=t) path, handing each body line to on_line.
+# Returns (status, etag) for 200 or 304. Anything else (including the server's
+# "go direct" kill switch, see _text_header()) raises, after starting the skip
+# window so callers fall back to their own path for a while.
+def _device_api_get(path, on_line, etag=None):
+    headers = ["X-Device-Key: " + app.secrets["device_api_key"], "X-Fw: " + FW_VERSION]
+    if etag:
+        headers.append("If-None-Match: " + etag)
+    retry_after = None
+    try:
+        status, _, etag, retry_after = _get_http_client().http_get(
+            _get_ntp_socketpool(), app.secrets["device_api_url"] + path, headers,
+            app.network._wifi.esp.TLS_MODE, on_line)
+        if status not in (200, 304):
+            raise OSError("device-api HTTP {}".format(status))
+        return status, etag
+    except Exception:
+        app.device_api_skip_until_utc_s = _now_s() + (retry_after or DEVICE_API_SKIP_S)
+        raise
+
+
+# A text reply's first line, "1 poll_s direct ...", split on spaces.
+def _text_header(text):
+    fields = text.split(" ")
+    if fields[2] != "0":
+        raise OSError("device-api says go direct")
+    return fields
+
+
+# One face line of a text reply, "la lo o ds de sr ss vu [label]", split on
+# spaces (o is "x" for a face the server couldn't build: no data, only the place).
+def _face(fields):
+    if fields[2] == "x":
+        return None
+    return {"o": int(fields[2]), "ds": int(fields[3]), "de": int(fields[4]),
+            "sr": int(fields[5]), "ss": int(fields[6]), "vu": int(fields[7])}
+
+
+# Collects a text config reply a line at a time (see http_client.http_get()'s
+# on_line), so neither the whole reply nor a parsed JSON tree is ever held.
+class _ConfigReader:
+    def __init__(self):
+        self.header = None
+        self.zones = []
+
+    def line(self, text):
+        if self.header is None:
+            self.header = _text_header(text)
+            return
+        fields = text.split(" ", 8)
+        zone = ZoneInfo(None)
+        zone.latitude = float(fields[0])
+        zone.longitude = float(fields[1])
+        zone.tz_abbr = fields[8]
+        face = _face(fields)
+        if face is not None:
+            zone.apply_face(face)
+        # else valid_until stays 0, so read_zone() fetches it on its own.
+        self.zones.append(zone)
+
+
+# Adds a value to an Adafruit IO feed (the error log), with the account in
+# secrets.py. Replaces MatrixPortal's push_to_io(), which needed adafruit_io
+# and adafruit_requests loaded (see portal_lite.py).
+def push_to_io(feed_key, value):
+    status, _, _, _ = _get_http_client().http_get(
+        _get_ntp_socketpool(),
+        "https://io.adafruit.com/api/v2/{}/feeds/{}/data".format(app.secrets["aio_username"], feed_key),
+        ("X-AIO-Key: " + app.secrets["aio_key"], "Content-Type: application/json"),
+        app.network._wifi.esp.TLS_MODE, lambda line: None, "POST", json.dumps({"value": value}))
+    if status not in (200, 201):
+        raise OSError("Adafruit IO HTTP {}".format(status))
 
 
 def _get_config_impl():
-    KEY_ENDPOINT = "config_endpoint"
-    KEY_FEED = "config_feed"
-    KEY_LOCAL_LABEL = 'local_label'
-    KEY_NITELITE = 'niteliteFrom'
-    KEY_RTC = 'dateTimeUtc'
-
-    feed_valid: bool = False
-    feed: str = ""
-    response = None
-    response_str: str
+    # Set False when device-api fails - get_config() uses this so a failure
+    # caught (and swallowed - retry scheduling is handled right here) inside
+    # this function isn't then also reported as a success by the outer
+    # wrapper, which would silently defeat both the stall-reset timer and
+    # note_network_failure()'s consecutive-MemoryError tracking.
+    success = True
 
     if app.ensure_connected():
-        app.log("getting config")
+        gc.collect()
+        app.log("getting config, free mem {} bytes".format(gc.mem_free()))
         app.set_status("cfg")
-        start_time = time.monotonic()
+        app.local_label = appconfig.get('local_label', 'LCL')
 
-        if KEY_LOCAL_LABEL in appconfig:
-            app.local_label = appconfig[KEY_LOCAL_LABEL]
-        else:
-            app.local_label = 'LCL'
-
-        if KEY_ENDPOINT in app.secrets:
-            app.log("getting {}".format(app.secrets[KEY_ENDPOINT]))
-
+        if _device_api_usable():
             try:
-                response_str = _http_get_json(app.secrets[KEY_ENDPOINT])
-                gc.collect()
-
-                app.log("got response")
-                app.log("JSON response {} bytes".format(len(response_str)))
-
-                response = json.loads(response_str)
-
-                # NOTE: This will be zero if the service returns URLs for clock faces.
-                app.next_config_read_utc_s = util_time.parse_datetime(response['validUntilUtc'])
-                if app.next_config_read_utc_s == 0:
-                    app.log("WARNING: Next config read == 0")
-
-                app.config_read = True
-                feed_valid = True
-            except ValueError as ex:
-                app.log_exception(ex, "ValueError in get_config. Will retry")
-
-                if app.config_read:
-                    app.next_config_read_utc_s = time.mktime(time.localtime()) + 30
-                else:
-                    app.next_config_read_utc_s = time.mktime(time.localtime()) + 5
+                reader = _ConfigReader()
+                status, etag = _device_api_get(
+                    "/api/v1/clock/config?fmt=t&id=" + app.secrets.get("clock_profile", ""),
+                    reader.line, app.config_etag)
+                if status == 304:
+                    app.log("config unchanged")
+                    app.next_config_read_utc_s = _now_s() + app.config_poll_s
+                    return success
+                _apply_config(reader, etag)
+                return success
             except Exception as ex:
-                app.log_exception(ex, "An error occured in get_config. Will retry")
+                app.log_exception(ex, "device-api config failed, using last good config")
+                success = False
+                app.note_network_failure(isinstance(ex, MemoryError))
 
-                if app.config_read:
-                    app.next_config_read_utc_s = time.mktime(time.localtime()) + 30
-                else:
-                    app.next_config_read_utc_s = time.mktime(time.localtime()) + 5
-        else:
-            # Get the most recent item from the feed.
-            if KEY_FEED in appconfig:
-                feed = appconfig[KEY_FEED]
-                feed_valid = True
-            elif KEY_FEED in app.secrets:
-                feed = app.secrets[KEY_FEED]
-                feed_valid = True
-
-            if feed_valid:
-                app.log("getting feed {}".format(feed))
-
-                response_str = app.network.get_io_feed(feed)
-                app.log("response in {sec}".format(sec=time.monotonic() - start_time))
-
-                last_update = util_time.parse_datetime(response_str["updated_at"])
-                now_utc_s = time.mktime(time.localtime())
-                age_days = (now_utc_s - last_update) / 60 / 60 / 24
-                if (age_days > 5):
-                    # The API expires data after seven days.
-                    app.log("re-uploading feed {feed}".format(feed=feed))
-                else:
-                    app.log("feed {feed} is {d} days old".format(feed=feed, d=age_days))
-
-                response = json.loads(response_str['last_value'])
-
-        if feed_valid and (response != None):
-            if KEY_RTC in response:
-                utc_s = util_time.parse_datetime(response[KEY_RTC])
-                app.log("setting RTC from config {} -> {}".format(response[KEY_RTC], utc_s))
-                set_rtc(time.localtime(utc_s))
-
-            if app.next_config_read_utc_s == 0:
-                app.next_config_read_utc_s = app.next_rtc_update_utc_s
-
-            if KEY_NITELITE in response:
-                app.nite_lite_on_str = response[KEY_NITELITE]
-                app.nite_lite_off_str = response['niteliteTo']
-
-            if (response['faces'] != None) and (len(response['faces']) > 0):
-                read_faces(response['faces'])
-
-                zone = app.zone_info[0]
-                zone.tz_abbr = app.local_label
-
-                if KEY_NITELITE in response:
-                    set_nitelite(zone.utc_offset_sec)
-
-            elif (response['faceUrls'] != None) and (len(response['faceUrls']) > 0):
-                read_urls(response['faceUrls'])
-
-                if len(app.zone_info) > 0:
-                    zone = app.zone_info[0]
-                    if zone.is_valid():
-                        set_nitelite(zone.utc_offset_sec)
-
-        elif len(app.zone_info) == 0:
+        if len(app.zone_info) == 0:
+            # Cold start without device-api: the built-in locations, with each
+            # zone's data from the upstream APIs (see read_zone()).
+            app.log("using locations.py")
             load_locations(locations)
+            for key, attr in (('nite_lite_on', 'nite_lite_on_str'), ('nite_lite_off', 'nite_lite_off_str')):
+                if ':' in appconfig.get(key, ''):
+                    setattr(app, attr, appconfig[key])
+
+        # Try device-api again once its skip window is over, or hourly if this
+        # board has no device-api settings.
+        if "device_api_url" in app.secrets:
+            app.next_config_read_utc_s = max(app.device_api_skip_until_utc_s, _now_s() + CONFIG_POLL_MIN_S)
+        else:
+            app.next_config_read_utc_s = _now_s() + CONFIG_POLL_MAX_S
+
+    return success
+
+
+# config  A _ConfigReader that has read device-api's text config: its header
+#         is ["1", poll_s, direct, nf, nt] (nite lite from/to, local "HH:MM:SS"),
+#         its zones one per face, the owner's first.
+def _apply_config(config, etag):
+    header = config.header
+    zones = config.zones
+    if header is None or len(zones) == 0:
+        raise ValueError("config has no faces")
+    zones[0].tz_abbr = app.local_label
+
+    if len(zones) != len(app.zone_info):
+        # Start with either the last clock line or last zone.
+        app.aux_zone_index = min(len(app.clock_lines), len(zones)) - 1
+    app.zone_info = zones
+
+    poll_s = int(header[1])
+    app.config_poll_s = min(max(poll_s, CONFIG_POLL_MIN_S), CONFIG_POLL_MAX_S)
+    app.next_config_read_utc_s = _now_s() + app.config_poll_s
+    app.config_etag = etag
+    app.config_read = True
+    app.log("config: {} zones, next read in {} s".format(len(zones), app.config_poll_s))
+
+    app.nite_lite_on_str = header[3]
+    app.nite_lite_off_str = header[4]
+    if zones[0].is_valid():
+        set_nitelite(zones[0].utc_offset_sec)
 
 
 def set_nitelite(utc_offset_s: int):
@@ -345,51 +277,6 @@ def set_nitelite(utc_offset_s: int):
             app.set_mode(app.DISPLAY_CLOCK)
         else:
             app.set_mode(app.DISPLAY_NITELITE)
-
-
-def read_faces(faces):
-    KEY_ID = 'id'
-
-    for idx in range(len(faces)):
-        face = faces[idx]
-
-        if idx < len(app.zone_info):
-            zone = app.zone_info[idx]
-            if zone.id != face[KEY_ID]:
-                app.log("Replacing zone {} with {}".format(zone.id, face[KEY_ID]))
-                zone = ZoneInfo(None)
-                app.zone_info[idx] = zone
-            else:
-                app.log("Zone OK {}".format(face[KEY_ID]))
-        else:
-            app.log("Adding zone {}".format(face[KEY_ID]))
-            zone = ZoneInfo(None)
-            app.zone_info.append(zone)
-
-        update_zone(zone, face)
-
-
-def read_urls(urls):
-    for idx in range(len(urls)):
-        url = urls[idx]
-
-        if idx < len(app.zone_info):
-            zone = app.zone_info[idx]
-            if (zone.url != url) or (zone.valid_until_utc_s == 0):
-                app.log("Replacing zone {} with {}".format(zone.url, url))
-                zone = ZoneInfo(None)
-                app.zone_info[idx] = zone
-            else:
-                app.log("Zone OK {}".format(url))
-                utc_offset_sec = app.zone_info[0].utc_offset_sec
-                app.log("...will update at {} + {} -> {}".format(zone.valid_until_utc_s, utc_offset_sec, zone.valid_until_utc_s + utc_offset_sec))
-                app.log("...will update at {}".format(util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), utc_offset_sec)))
-        else:
-            app.log("Adding zone {}".format(url))
-            zone = ZoneInfo(None)
-            app.zone_info.append(zone)
-
-        zone.url = url
 
 
 def get_mode_change():
@@ -447,7 +334,15 @@ _ntp_socketpool = None  # lazily built; wraps network's existing esp32spi interf
 def _get_ntp_socketpool():
     global _ntp_socketpool
     if _ntp_socketpool is None:
-        from adafruit_esp32spi_socketpool import SocketPool
+        # A MemoryError partway through this import leaves a half-built module
+        # in sys.modules, and every later try then fails with "cannot import
+        # name SocketPool" (seen on the attic clock: NTP never recovered).
+        # Evict it so the next try is a clean import - see _get_http_client().
+        try:
+            from adafruit_esp32spi_socketpool import SocketPool
+        except (MemoryError, ImportError):
+            sys.modules.pop("adafruit_esp32spi_socketpool", None)
+            raise
         # Reuses network's already-connected ESP32 interface (one SPI bus only).
         _ntp_socketpool = SocketPool(app.network._wifi.esp)
     return _ntp_socketpool
@@ -512,11 +407,11 @@ def update_rtc():
         except ValueError as ex:
             app.log_exception(ex, "ValueError occurred updating RTC")
             app.next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
-            app.note_network_failure()
+            app.note_network_failure(isinstance(ex, MemoryError))
         except Exception as ex:
             app.log_exception(ex, "Error occurred updating RTC")
             app.next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
-            app.note_network_failure()
+            app.note_network_failure(isinstance(ex, MemoryError))
     else:
         app.next_rtc_update_utc_s = time.mktime(time.localtime()) + 5
         app.note_network_failure()
@@ -524,64 +419,122 @@ def update_rtc():
     return result
 
 
-# zone      The zone to update
-# face      The dictionary from the API call
-def update_zone(zone: ZoneInfo, face):
-    zone.id = face['id']
-
-    zone.utc_offset_sec = face['utcOffsetS']
-    zone.tz_abbr = face['loc_name']
-
-    if face['sunriseUtc'] == '0001-01-01T00:00:00':
-        app.log("BAD DATA: ".format(json.dumps(face)))
-
-        zone.next_check_utc_s = time.mktime(time.localtime()) + 5
-        zone.valid_until_utc_s = zone.next_check_utc_s
-    else:
-        zone.sunrise_utc_s = util_time.parse_datetime(face['sunriseUtc'])
-        zone.sunset_utc_s = util_time.parse_datetime(face['sunsetUtc'])
-        zone.dst_start_utc_s = face['dstStart']
-        zone.dst_end_utc_s = face['dstEnd']
-        zone.next_check_utc_s = util_time.parse_datetime(face['validUntilUtc'])
-        zone.valid_until_utc_s = util_time.parse_datetime(face['validUntilUtc'])
-
-    app.log("Zone {} will update at {} ({})".format(zone.id,
-                                                util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), zone.utc_offset_sec),
-                                                util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), app.zone_info[0].utc_offset_sec)))
-
-
-# zone  The zone to update. Should have a valid url.
+# zone      The zone to refresh: from device-api if it's usable. Otherwise the
+#           zone's last data is rolled forward on the board (see _extrapolate());
+#           only a zone with no data at all goes to the upstream APIs, which
+#           often doesn't fit in this board's heap.
 def read_zone(zone: ZoneInfo, is_primary):
-    response_str: str
+    if not app.ensure_connected():
+        _zone_failed(zone)
+        app.note_network_failure()
+        return
 
-    if (zone.url != None) and (zone.url != ""):
-        if app.ensure_connected():
+    face = None
+    source = "device-api"
+    try:
+        if _device_api_usable():
             try:
-                app.log(f"Reading {zone.url}")
-                response_str = _http_get_json(zone.url)
-                gc.collect()
+                got = []
 
-                app.log("got response")
-                app.log(f"JSON response {len(response_str)} bytes")
+                def on_line(text):
+                    if got:
+                        got.append(_face(text.split(" ")))
+                    else:
+                        got.append(_text_header(text))
 
-                face = json.loads(response_str)
-                update_zone(zone, face)
-
-                if is_primary:
-                    set_nitelite(zone.utc_offset_sec)
-
-                app.note_network_success()
-
+                _device_api_get("/api/v1/clock/face?fmt=t&lat={}&lon={}".format(zone.latitude, zone.longitude), on_line)
+                if len(got) == 2:
+                    face = got[1]
+                got = None
             except Exception as ex:
-                app.log_exception(ex, "Error occurred updating from {}".format(zone.url))
+                app.log_exception(ex, "device-api face failed for {}".format(zone.tz_abbr))
+        if face is None:
+            if zone.is_valid():
+                source = "last data"
+                face = _extrapolate(zone)
+            else:
+                source = "upstream"
+                face = _upstream_face(zone)
 
-                zone.next_check_utc_s = time.mktime(time.localtime()) + 5
-                zone.valid_until_utc_s = zone.next_check_utc_s
-                app.note_network_failure()
-        else:
-            zone.next_check_utc_s = time.mktime(time.localtime()) + 5
-            zone.valid_until_utc_s = zone.next_check_utc_s
+        zone.apply_face(face)
+        face = None
+        app.log("Zone {} from {}, will update at {}".format(zone.tz_abbr, source,
+            util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), zone.utc_offset_sec)))
 
-            utc_offset_sec = app.zone_info[0].utc_offset_sec
-            app.log("Zone {} will update at {}".format(zone.id, util_time.isoformat_utc(time.localtime(zone.valid_until_utc_s), utc_offset_sec)))
-            app.note_network_failure()
+        if is_primary:
+            set_nitelite(zone.utc_offset_sec)
+
+        if source != "last data":
+            app.note_network_success()
+
+    except Exception as ex:
+        app.log_exception(ex, "Error updating zone {}".format(zone.tz_abbr))
+        _zone_failed(zone)
+        app.note_network_failure(isinstance(ex, MemoryError))
+
+
+# Retry soon, backing off after a few failures so a dead upstream isn't hammered.
+def _zone_failed(zone: ZoneInfo):
+    zone.failures += 1
+    zone.next_check_utc_s = _now_s() + (5 if zone.failures < 3 else 60)
+    zone.valid_until_utc_s = zone.next_check_utc_s
+
+
+# The zone's face rolled forward from its last data, for when device-api can't
+# be reached: sunrise/sunset move a day at a time (tomorrow's are within a
+# couple of minutes of today's), and a DST change that happened since the last
+# refresh is applied here (ds/de are the DST period's start/end; savings are
+# assumed to be the usual hour). Valid until the next of those, but no later
+# than when device-api is tried again.
+def _extrapolate(zone: ZoneInfo):
+    DAY_S = 24 * 60 * 60
+    now_s = _now_s()
+    last_vu = zone.valid_until_utc_s
+    offset_s = zone.utc_offset_sec
+    if last_vu <= zone.dst_start_utc_s <= now_s:
+        offset_s += 60 * 60
+    if last_vu <= zone.dst_end_utc_s <= now_s:
+        offset_s -= 60 * 60
+
+    sunrise = zone.sunrise_utc_s
+    while sunrise <= now_s:
+        sunrise += DAY_S
+    sunset = zone.sunset_utc_s
+    while sunset <= now_s:
+        sunset += DAY_S
+
+    valid_until = min(sunrise, sunset)
+    if "device_api_url" in app.secrets:
+        valid_until = min(valid_until, max(app.device_api_skip_until_utc_s, now_s + 60))
+    for t in (zone.dst_start_utc_s, zone.dst_end_utc_s):
+        if t > now_s:
+            valid_until = min(valid_until, t)
+
+    return {"o": offset_s, "ds": zone.dst_start_utc_s, "de": zone.dst_end_utc_s,
+            "sr": sunrise, "ss": sunset, "vu": valid_until}
+
+
+# The zone's face from timeapi.io/sunrisesunset.io (see zone_upstream.py), which
+# is only imported for the call so its compile cost isn't paid otherwise.
+def _upstream_face(zone: ZoneInfo):
+    http = _get_http_client()
+    pool = _get_ntp_socketpool()
+    tls_mode = app.network._wifi.esp.TLS_MODE
+
+    def get(url):
+        status, body, _, _ = http.http_get(pool, url, (), tls_mode)
+        if status != 200:
+            raise OSError("HTTP {} from {}".format(status, url))
+        return body
+
+    gc.collect()
+    app.log("upstream fallback for {}, free mem {} bytes".format(zone.tz_abbr, gc.mem_free()))
+    try:
+        import zone_upstream
+        return zone_upstream.get_face(get, zone.latitude, zone.longitude, _now_s())
+    finally:
+        # Also evicts a half-imported module after a MemoryError (see
+        # _get_http_client()), so the next attempt gets a clean import.
+        sys.modules.pop("zone_upstream", None)
+        zone_upstream = None
+        gc.collect()

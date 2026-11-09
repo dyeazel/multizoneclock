@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # Big Board - everything needed only after the display is already up. Imported
-# (and its run() called) from code.py only once MatrixPortal() has succeeded, so
+# (and its run() called) from code.py only once Portal() (portal_lite.py) has succeeded, so
 # this module's compile cost doesn't count against that critical allocation.
 
 import json
@@ -44,6 +44,21 @@ DISPLAY_NET_INFO = 3
 MIN_DRIFT_INTERVAL_S = 300
 # How often to nudge the RTC toward the drift-corrected estimate between syncs.
 RTC_NUDGE_INTERVAL_S = 60
+
+# drift_ppm is no longer persisted in NVM (see below) - a hang between two
+# normal ~hourly syncs could previously produce a wildly wrong persisted
+# value that then silently poisoned every future boot. Instead, take a few
+# extra NTP samples in the minutes right after boot to get a rough drift
+# estimate quickly. Each check is compared against the FIRST post-boot
+# sample (not the immediately-preceding one - see apply_synced_time()'s
+# drift_reference param), so the window - and thus the estimate's accuracy -
+# only grows as boot proceeds, rather than restarting from a noisy few-minute
+# gap each time. At this spacing, MIN_DRIFT_INTERVAL_S's guard naturally means
+# only the last two checks (10 and 15 minutes since the first sample) actually
+# produce a drift update; the earlier ones just get the RTC itself accurate
+# sooner. The normal ~hourly cadence takes over and keeps refining drift_ppm
+# once these checks are done.
+BOOT_DRIFT_CHECK_OFFSETS_S = (60, 300, 600, 900)  # 1, 5, 10, 15 minutes after boot
 
 # Tried in order; mirrors mini-clock's configTime() multi-server fallback.
 NTP_SERVERS = ("0.adafruit.pool.ntp.org", "time.cloudflare.com", "time.google.com")
@@ -90,6 +105,12 @@ mode_change: ModeChange | None = None
 mode_change_temp: ModeChange | None = None
 last_error = None
 config_read = False
+# device-api state (see network_sync.py): the last config reply's ETag, how
+# long until the next config read, and when to try device-api again after it
+# failed (until then zones come straight from the upstream APIs).
+config_etag = None
+config_poll_s = 60 * 60
+device_api_skip_until_utc_s = 0
 last_gc_utc_s = 0
 local_label = 'LCL'
 aux_screen_lines = []
@@ -100,9 +121,9 @@ hardware = None
 network = None
 display = None
 secrets = None
-_set_saved_drift_ppm = None
 
 # Clock drift compensation state (see apply_synced_time/nudge_rtc_for_drift).
+# drift_ppm always starts at 0 each boot now - see BOOT_DRIFT_CHECK_OFFSETS_S.
 drift_ppm = 0.0
 drift_baseline_set = False
 last_sync_utc_s = 0.0
@@ -113,6 +134,15 @@ last_network_success_monotonic = 0.0
 # Last time we hardware-reset the ESP32 co-processor to try to clear a stuck
 # connect/scan state - see ESP_RESET_MIN_INTERVAL_S/ensure_connected().
 last_esp_reset_monotonic = None
+# See CONSECUTIVE_MEMORY_ERROR_RELOAD_COUNT/note_network_failure().
+consecutive_memory_errors = 0
+
+# Post-boot drift-priming state - see BOOT_DRIFT_CHECK_OFFSETS_S/
+# _run_boot_drift_check().
+boot_monotonic = 0.0
+boot_drift_check_idx = 0
+boot_drift_reference = None  # (utc_s, monotonic) of the first post-boot sync
+boot_drift_next_attempt_monotonic = 0.0
 # ------------------------------------------------------------------------------------
 
 
@@ -120,45 +150,89 @@ def log(message: str, send_serial: bool = True):
     global uart
     global zone_info
 
-    utc_offset_sec: int = 0
+    # log()/log_exception() are called from nearly every exception handler in
+    # this codebase, very often while the heap is already the most starved it
+    # gets (that's usually *why* there's an exception to log). This has
+    # actually happened: a MemoryError while just formatting a log line
+    # escaped log() uncaught, which escaped the caller's except block
+    # uncaught, which hit another unguarded log_exception() call further up
+    # and threw *again* with nothing left to catch it - crashing the whole
+    # program instead of just failing to log one line. So: every allocation
+    # in here is wrapped, and there's a no-allocation-required last resort.
+    try:
+        utc_offset_sec: int = 0
 
-    if isinstance(message, list) or isinstance(message, dict):
-        message = json.dumps(message)
-    elif not isinstance(message, str):
-        message = str(message)
+        if isinstance(message, list) or isinstance(message, dict):
+            message = json.dumps(message)
+        elif not isinstance(message, str):
+            message = str(message)
 
-    if len(zone_info) > 0:
-        utc_offset_sec = zone_info[0].utc_offset_sec
+        if len(zone_info) > 0:
+            utc_offset_sec = zone_info[0].utc_offset_sec
 
-    msg = f"{util_time.isoformat_utc(time.localtime(), utc_offset_sec)}"
-    msg = f"{msg}: {message.replace("\\r\\n", "\n")}"
-
-    print(msg)
-    if send_serial:
-        msg = f"{msg}\n"
-        data = msg.encode('utf-8')
+        msg = "{}: {}".format(util_time.isoformat_utc(time.localtime(), utc_offset_sec),
+                               message.replace("\r\n", "\n"))
+    except Exception:
+        # Fall back to the raw message, no timestamp/zone formatting - needs
+        # far less memory to produce.
         try:
-            uart.write(data)
+            msg = str(message)
+        except Exception:
+            try:
+                print("(log failed - out of memory)")
+            except Exception:
+                pass
+            return
+
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+    if send_serial:
+        try:
+            uart.write((msg + "\n").encode("utf-8"))
         except Exception as uart_ex:
             # A failing UART write must never itself be fatal.
-            print("log: uart.write failed: {}".format(uart_ex))
+            try:
+                print("log: uart.write failed: {}".format(uart_ex))
+            except Exception:
+                pass
 
 
 def log_exception(ex: Exception, message: str = ""):
-    log(f"Exception type: {type(ex)}")
-    log(str(ex))
-
-    if message != "":
-        log(message)
-
-    # Sometimes get a MemoryError during exception handling.  Do a gc first.
-    gc.collect()
+    # Must be unconditionally safe to call, for the same reason log() must be
+    # (see its comment) - this function IS the exception handler for most of
+    # the codebase, so it can never be allowed to raise.
     try:
-        stacktrace = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
-        log(stacktrace)
-    except Exception as format_ex:
-        # Formatting/logging the traceback must never itself be fatal.
-        log("log_exception: failed to format traceback: {}".format(format_ex))
+        log("Exception type: {}".format(type(ex)))
+        log(str(ex))
+
+        if message != "":
+            log(message)
+
+        # Sometimes get a MemoryError during exception handling.  Do a gc first.
+        gc.collect()
+        try:
+            stacktrace = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
+            log(stacktrace)
+        except Exception as format_ex:
+            # traceback.format_exception() builds one big joined string (and
+            # reads source lines for context) before returning anything,
+            # which itself needs memory - on a heap tight enough to be
+            # raising MemoryError in the first place, that can fail too,
+            # leaving no location info beyond the type/message logged above.
+            # (A hand-rolled fallback that walks ex.__traceback__ doesn't
+            # work either - CircuitPython's traceback objects don't expose
+            # tb_lineno/tb_frame to Python code, and this build's sys module
+            # has no print_exception() either - both confirmed by testing.)
+            log("log_exception: failed to format traceback: {}".format(format_ex))
+    except Exception as outer_ex:
+        # Truly last resort.
+        try:
+            print("log_exception failed:", outer_ex)
+        except Exception:
+            pass
 
 
 def button_dn_short():
@@ -458,6 +532,19 @@ def set_status(message):
     clock_lines[0].zone_label.text = message
 
 
+# Shows a short error code in the time zone name area from an exception handler.
+# Changing label text allocates, so this must not raise when memory is exhausted.
+def show_error_code(text):
+    try:
+        clock_lines[0].zone_label.text = text
+    except MemoryError:
+        gc.collect()
+        try:
+            clock_lines[0].zone_label.text = text
+        except MemoryError:
+            pass
+
+
 def gc_collect():
     global last_gc_utc_s
 
@@ -518,10 +605,49 @@ def update_ip_address(ip_address):
 # Call after any network op succeeds/fails - see NETWORK_STALL_RELOAD_S.
 def note_network_success():
     global last_network_success_monotonic
+    global consecutive_memory_errors
     last_network_success_monotonic = time.monotonic()
+    consecutive_memory_errors = 0
 
 
-def note_network_failure():
+# is_memory_error: pass True when the failure being reported was a
+# MemoryError. Other network ops succeeding in between (get_config()/
+# update_rtc()/read_zone() are each tracked independently) already resets
+# NETWORK_STALL_RELOAD_S's timer, which is right for a general connectivity
+# problem - but it means one specific op stuck in a MemoryError loop while
+# everything else works fine could in principle retry forever without ever
+# tripping that safety net. That's exactly what happened once already: a
+# single zone URL failed with MemoryError many times in a row (other zones
+# succeeding throughout) until a second MemoryError during the *logging* of
+# the first one cascaded into an unhandled crash (see log_exception()'s
+# comment). CONSECUTIVE_MEMORY_ERROR_RELOAD_COUNT is a much shorter, tighter
+# circuit breaker for that specific pattern - reset to 0 by any success
+# anywhere, incremented only by MemoryErrors specifically (a burst of
+# ordinary connectivity errors is left to the existing stall timer, since
+# that's not the fragmentation problem this guards against).
+#
+# Set well above what ordinary heap-fragmentation recovery needs, not just
+# above zero: the retry-with-gc.collect() loop routinely takes 15-20+
+# consecutive attempts to stumble onto a workable memory layout on its own
+# (observed repeatedly before this breaker existed) - an 8-count threshold
+# was cutting that off well before it had a real chance to self-heal, forcing
+# a full reset (WiFi reconnect + resync, ~10-15s) in place of what would
+# usually have been a plain successful retry a few seconds later.
+CONSECUTIVE_MEMORY_ERROR_RELOAD_COUNT = 25
+
+
+def note_network_failure(is_memory_error=False):
+    global consecutive_memory_errors
+
+    if is_memory_error:
+        consecutive_memory_errors += 1
+        if consecutive_memory_errors >= CONSECUTIVE_MEMORY_ERROR_RELOAD_COUNT:
+            log("{} consecutive MemoryErrors with no successful network op in between "
+                "- heap is too fragmented to recover on its own. Resetting.".format(
+                    consecutive_memory_errors))
+            time.sleep(0.5)
+            microcontroller.reset()
+
     if time.monotonic() - last_network_success_monotonic > NETWORK_STALL_RELOAD_S:
         log("No successful network activity in over {} minutes. Resetting to recover.".format(NETWORK_STALL_RELOAD_S // 60))
         time.sleep(0.5)
@@ -530,7 +656,13 @@ def note_network_failure():
 
 # Applies an authoritative UTC time to the RTC and updates the drift estimate
 # used by nudge_rtc_for_drift() to stay close between syncs.
-def apply_synced_time(utc_s):
+#
+# drift_reference, if given, is an (ref_utc_s, ref_monotonic) tuple to compare
+# against instead of the normal last_sync_utc_s/last_sync_monotonic chaining -
+# used by _run_boot_drift_check() so each post-boot check's drift estimate is
+# computed against the very first post-boot sample (a window that only grows,
+# and so only gets less noisy) rather than the immediately-preceding sample.
+def apply_synced_time(utc_s, drift_reference=None):
     global drift_ppm
     global drift_baseline_set
     global last_sync_utc_s
@@ -540,11 +672,15 @@ def apply_synced_time(utc_s):
     now_monotonic = time.monotonic()
 
     if drift_baseline_set:
-        device_elapsed_s = now_monotonic - last_sync_monotonic
-        actual_elapsed_s = utc_s - last_sync_utc_s
+        if drift_reference is not None:
+            ref_utc_s, ref_monotonic = drift_reference
+        else:
+            ref_utc_s, ref_monotonic = last_sync_utc_s, last_sync_monotonic
+
+        device_elapsed_s = now_monotonic - ref_monotonic
+        actual_elapsed_s = utc_s - ref_utc_s
         if (actual_elapsed_s > MIN_DRIFT_INTERVAL_S) and (device_elapsed_s > 1.0):
             drift_ppm = (actual_elapsed_s - device_elapsed_s) / device_elapsed_s * 1e6
-            _set_saved_drift_ppm(drift_ppm)  # persists across reboots
             log("drift: {ppm:.2f} ppm ({secs:.2f}s over {elapsed:.0f}s)".format(
                 ppm=drift_ppm, secs=actual_elapsed_s - device_elapsed_s, elapsed=device_elapsed_s))
 
@@ -555,6 +691,39 @@ def apply_synced_time(utc_s):
     last_sync_monotonic = now_monotonic
     drift_baseline_set = True
     next_rtc_nudge_monotonic = now_monotonic + RTC_NUDGE_INTERVAL_S
+
+
+# Runs one of the post-boot drift-priming checks (see BOOT_DRIFT_CHECK_OFFSETS_S).
+# Advances boot_drift_check_idx only on success, so a failed attempt (no
+# connection, NTP timeout, etc.) just gets retried a few seconds later without
+# losing its slot in the schedule.
+def _run_boot_drift_check():
+    global boot_drift_check_idx
+    global boot_drift_reference
+    global boot_drift_next_attempt_monotonic
+
+    if not ensure_connected():
+        note_network_failure()
+        boot_drift_next_attempt_monotonic = time.monotonic() + 5
+        return
+
+    import network_sync as ns
+    try:
+        utc_s = ns.sync_time_via_ntp()
+    except Exception as ex:
+        log_exception(ex, "boot drift check failed")
+        note_network_failure(isinstance(ex, MemoryError))
+        boot_drift_next_attempt_monotonic = time.monotonic() + 5
+        return
+
+    log("boot drift check {}/{}".format(boot_drift_check_idx + 1, len(BOOT_DRIFT_CHECK_OFFSETS_S)))
+    apply_synced_time(utc_s, drift_reference=boot_drift_reference)
+    note_network_success()
+
+    if boot_drift_reference is None:
+        boot_drift_reference = (utc_s, last_sync_monotonic)
+
+    boot_drift_check_idx += 1
 
 
 # Nudges the RTC using the learned drift rate. Self-throttled, safe every loop iteration.
@@ -664,20 +833,19 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
 # update_zone/read_zone moved to network_sync.py (lazily imported - see run()).
 
 
-def run(hardware_, uart_, initial_drift_ppm, set_saved_drift_ppm_):
-    global hardware, uart, network, display, secrets, _set_saved_drift_ppm
-    global drift_ppm, last_network_success_monotonic
+def run(hardware_, uart_):
+    global hardware, uart, network, display, secrets
+    global last_network_success_monotonic, boot_monotonic
     global color, aux_zones, font, fontHeight, font2, font2Height
     global COLOR_Black, COLOR_Red, COLOR_Amber, COLOR_Green, COLOR_Blue
     global display_mode_preferred, aux_zone_index, next_aux_zone_time
 
     hardware = hardware_
     uart = uart_
-    drift_ppm = initial_drift_ppm
-    _set_saved_drift_ppm = set_saved_drift_ppm_
     last_network_success_monotonic = time.monotonic()
+    boot_monotonic = time.monotonic()
 
-    display = hardware.graphics.display
+    display = hardware.display
     network = hardware.network
 
     # Imported here, before font loading/ClockLine creation eat most of the
@@ -688,6 +856,27 @@ def run(hardware_, uart_, initial_drift_ppm, set_saved_drift_ppm_):
     gc.collect()
     log("free mem before importing network_sync: {} bytes".format(gc.mem_free()))
     import network_sync as ns
+
+    # Same reasoning, one level deeper: http_client.py (network_sync's HTTP
+    # client, split out into its own file specifically to keep network_sync's
+    # own import cheap - see network_sync.py's comment) was still being
+    # imported lazily on first actual fetch - which happens deep in the main
+    # loop, well after font loading/ClockLine creation, by which point only a
+    # few KB were left free. That's not occasional bad luck - it failed on
+    # every single boot, needing a few hundred more bytes each time. Trigger
+    # it here instead, via network_sync's own _get_http_client() (so its
+    # sys.modules cleanup-on-failure logic applies here too, not just later) -
+    # at the same generous checkpoint as network_sync itself. Not fatal if
+    # this doesn't pan out for some reason: _get_http_client() gets called
+    # the same way from get_config()/read_zone() later regardless, so this is
+    # just trying to get the (much likelier to succeed) early attempt in
+    # first.
+    gc.collect()
+    log("free mem before importing http_client: {} bytes".format(gc.mem_free()))
+    try:
+        ns._get_http_client()
+    except Exception as ex:
+        log_exception(ex, "Could not eagerly import http_client - will retry on first use")
 
     try:
         from secrets import secrets
@@ -743,6 +932,12 @@ def run(hardware_, uart_, initial_drift_ppm, set_saved_drift_ppm_):
     while True:
         # Self-throttled to RTC_NUDGE_INTERVAL_S internally.
         nudge_rtc_for_drift()
+
+        if boot_drift_check_idx < len(BOOT_DRIFT_CHECK_OFFSETS_S):
+            now_monotonic = time.monotonic()
+            if (now_monotonic - boot_monotonic >= BOOT_DRIFT_CHECK_OFFSETS_S[boot_drift_check_idx]) and \
+               (now_monotonic >= boot_drift_next_attempt_monotonic):
+                _run_boot_drift_check()
 
         utc_now_s = time.mktime(time.localtime())
         if utc_now_s >= next_rtc_update_utc_s:
@@ -809,32 +1004,42 @@ def run(hardware_, uart_, initial_drift_ppm, set_saved_drift_ppm_):
                     # Set this after we update the timezone info, because the update is expensive
                     next_aux_zone_time = time.mktime(time.localtime()) + appconfig["aux_time_zone_s"]
 
-                    hardware.scroll_text(0.05)
 
             except BrokenPipeError as e:
                 log_exception(e)
-                clock_lines[0].zone_label.text = "bpe"
+                show_error_code("bpe")
 
             except ConnectionError as e:
                 log_exception(e)
-                clock_lines[0].zone_label.text = "c.e"
+                show_error_code("c.e")
 
             except MemoryError as e:
+                # Free memory before logging, which itself needs some.
+                gc.collect()
                 log_exception(e)
-                clock_lines[0].zone_label.text = "mem"
+                note_network_failure(is_memory_error=True)
+                show_error_code("mem")
 
             except Exception as ex:
                 log("Exception")
 
                 # Save the error so it is written the next time we're connected.
-                last_error_local = traceback.format_exception(ex, ex, ex.__traceback__)
+                # Unguarded, this format_exception() call was another crash
+                # risk of the same kind fixed in log_exception() - it could
+                # throw MemoryError with nothing here to catch it.
+                try:
+                    last_error_local = "\n".join(traceback.format_exception(ex, ex, ex.__traceback__))
+                except Exception:
+                    last_error_local = "{}: {}".format(type(ex), ex)
                 log_exception(ex)
-                log(f"Stack trace type: {type(last_error_local)}")
-                set_last_error("\n".join(last_error_local))
+                set_last_error(last_error_local)
                 # Clean things up, which will also log the memory state.
-                gc_collect()
+                try:
+                    gc_collect()
+                except MemoryError:
+                    gc.collect()
                 log("An error occured, will retry")
-                clock_lines[0].zone_label.text = "err"
+                show_error_code("err")
 
             clock_lines[1].zone_label.color = color[COLOR_Blue]
 
