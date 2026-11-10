@@ -12,7 +12,6 @@
 # to a few KB), the few fields needed are pulled straight out of the text.
 
 import time
-import util_time
 
 TIME_API = "https://timeapi.io/api/timezone/coordinate?latitude={}&longitude={}"
 SUN_API = "https://api.sunrisesunset.io/json?lat={}&lng={}"
@@ -54,6 +53,15 @@ def _local_s(date, clock):
     return time.mktime((int(y), int(m), int(d), hour, int(mm), int(ss), -1, -1, -1))
 
 
+# "2026-03-08T08:00:00Z" (timeapi.io's DST dates, UTC; any fraction or zone
+# suffix ignored) -> epoch seconds. Sliced rather than util_time.parse_datetime():
+# that uses re, whose matcher recurses, and this deep in the app's call stack it
+# ran out of pystack ("pystack exhausted") on CircuitPython 8.2.7.
+def _iso_s(value):
+    return time.mktime((int(value[0:4]), int(value[5:7]), int(value[8:10]),
+                        int(value[11:13]), int(value[14:16]), int(value[17:19]), -1, -1, -1))
+
+
 # get(url) returns the reply body, or raises. now_s is the current UTC epoch.
 def get_face(get, latitude, longitude, now_s):
     # Sunrise/sunset, plus the UTC offset on that date.
@@ -72,8 +80,8 @@ def get_face(get, latitude, longitude, now_s):
         body = get(TIME_API.format(latitude, longitude))
         offset_s = _num(body, '"currentUtcOffset"', '"seconds":')
         if '"dstInterval":null' not in body:
-            dst_start = util_time.parse_datetime(_str(body, '"dstInterval"', '"dstStart":'))
-            dst_end = util_time.parse_datetime(_str(body, '"dstInterval"', '"dstEnd":'))
+            dst_start = _iso_s(_str(body, '"dstInterval"', '"dstStart":'))
+            dst_end = _iso_s(_str(body, '"dstInterval"', '"dstEnd":'))
     except Exception as ex:
         print("timeapi.io failed, no DST dates: {}".format(ex))
     body = None

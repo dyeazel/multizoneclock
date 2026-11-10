@@ -160,7 +160,26 @@ def http_get(pool, url, headers=(), tls_mode=None, on_line=None, method="GET", b
                 line = None
             body = b""
         elif chunked:
-            body = _read_chunked(reader)
+            # Inline rather than a helper function: called from deep in the app
+            # (read_zone -> zone_upstream -> here -> the ESP32 library), one more
+            # frame ran CircuitPython 8.2.7 out of pystack ("pystack exhausted")
+            # on timeapi.io's chunked replies.
+            # Collected as a list and joined once at the end, rather than
+            # `body += chunk` - reallocating a growing buffer for every chunk
+            # costs too much of this heap.
+            body = []
+            while True:
+                size = int(reader.read_until(b"\r\n")[:-2].decode("utf-8").split(";")[0], 16)
+                if size == 0:
+                    # "0\r\n" is read; with no trailer headers only one bare CRLF
+                    # follows, and the server then closes - waiting for
+                    # "\r\n\r\n" here blocked until ETIMEDOUT.
+                    reader.read_until(b"\r\n")
+                    break
+                body.append(reader.read_exact(size))
+                reader.read_until(b"\r\n")  # the chunk's trailing CRLF
+                gc.collect()
+            body = b"".join(body)
         elif content_length is not None:
             body = reader.read_exact(content_length) if content_length > 0 else b""
         else:
@@ -247,30 +266,3 @@ class _BufferedReader:
         self._pieces_len = 0
         return result
 
-
-def _read_chunked(reader):
-    # Collected as a list and joined once at the end, rather than `result +=
-    # chunk` in the loop - on this heap, repeatedly reallocating/copying a
-    # growing buffer for every chunk is exactly the kind of compounding cost
-    # that was tipping a already-tight memory budget over the edge.
-    chunks = []
-    while True:
-        # read_until includes the trailing delimiter itself - drop it, then do any
-        # string work in decoded str land (str methods are fully supported, unlike
-        # some bytearray/bytes methods on CircuitPython).
-        raw_line = reader.read_until(b"\r\n")[:-2]
-        size_str = raw_line.decode("utf-8").split(";")[0]
-        size = int(size_str, 16)
-        if size == 0:
-            # The last-chunk line just consumed above ("0\r\n") already accounts for
-            # one CRLF of the spec's "last-chunk CRLF, trailer-part, CRLF" tail. With
-            # no trailer headers (this server sends none), only one more bare CRLF
-            # remains on the wire - waiting for "\r\n\r\n" here blocked forever (the
-            # server closes the socket after sending just the "\r\n"), which is what
-            # was causing the ETIMEDOUT on nearly every fetch.
-            reader.read_until(b"\r\n")
-            break
-        chunks.append(reader.read_exact(size))
-        reader.read_until(b"\r\n")  # chunk's trailing CRLF
-        gc.collect()
-    return b"".join(chunks)
