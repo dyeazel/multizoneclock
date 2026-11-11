@@ -67,7 +67,7 @@ class Network:
             except (RuntimeError, ConnectionError) as error:
                 if (max_attempts is not None) and (attempt >= max_attempts):
                     self._status((100, 0, 0))
-                    raise OSError("Maximum number of attempts reached when trying to connect to WiFi: {}".format(error))
+                    raise OSError("WiFi failed after {} tries: {}".format(attempt, error))
                 print("Could not connect to internet", error)
                 attempt += 1
                 time.sleep(3)

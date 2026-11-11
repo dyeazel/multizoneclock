@@ -140,6 +140,11 @@ last_network_success_monotonic = 0.0
 last_esp_reset_monotonic = None
 # See CONSECUTIVE_MEMORY_ERROR_RELOAD_COUNT/note_network_failure().
 consecutive_memory_errors = 0
+# Wi-Fi diagnostics - see _wifi_failed()/_wifi_joined() and wifi_diag.py.
+wifi_failures = 0           # failed connects since the last good one
+wifi_failure_text = None    # the latest failure, with what the scan saw
+wifi_first_join = True      # the first join after boot is always reported
+no_wifi_screen = False      # the no-network screen is showing
 
 # Post-boot drift-priming state - see BOOT_DRIFT_CHECK_OFFSETS_S/
 # _run_boot_drift_check().
@@ -369,21 +374,114 @@ def ensure_connected():
             gc.collect()
             network.connect(2)
             log("Connected. IP Address {}".format(network.ip_address))
+            _wifi_joined()
         except OSError as e:
             log("OSError in ensure_connected")
             log_exception(e)
+            # Reset first: right after a failed connect the ESP32 often can't
+            # scan ("Expected EE but got FF", seen on the attic clock).
             _reset_esp_co_processor()
+            _wifi_failed(e)
         except RuntimeError as e:
             log("RuntimeError in ensure_connected")
             log_exception(e)
+            _wifi_failed(e)
         except ConnectionError as e:
             log("ConnectionError in ensure_connected")
             log_exception(e)
+            _wifi_failed(e)
 
     if network.is_connected:
         update_ip_address(network.ip_address)
 
     return network.is_connected
+
+# A connect attempt failed: scan to see what's in range (logged, kept for the
+# device log and for NVM if the board ends up resetting), and if the clock has
+# nothing to show yet, say so on screen rather than leaving it blank.
+def _wifi_failed(ex):
+    global wifi_failures, wifi_failure_text
+
+    wifi_failures += 1
+    seen = None
+    for attempt in range(2):
+        try:
+            import wifi_diag
+            seen = wifi_diag.scan(network._wifi.esp, secrets["ssid"])
+            break
+        except Exception as scan_ex:
+            seen = "scan failed: {}".format(scan_ex)
+            time.sleep(1)
+    wifi_failure_text = "try {}: {}; {}".format(wifi_failures, ex, seen)
+    log("Wi-Fi " + wifi_failure_text)
+    if len(zone_info) == 0:
+        _show_no_wifi()
+
+
+# Connected: report which access point it joined, how many tries it took, and
+# anything saved in NVM by a reset - on the first join after boot, or after
+# any failure. Never raises.
+def _wifi_joined():
+    global wifi_failures, wifi_failure_text, wifi_first_join
+
+    try:
+        import wifi_diag
+        esp = network._wifi.esp
+        if not wifi_diag.last_seen:
+            # First join with no failed attempt before it: scan once, so the
+            # report shows the other access points in range too.
+            wifi_diag.scan(esp, secrets["ssid"])
+        text = "Wi-Fi {}; {}".format(wifi_diag.joined(esp), wifi_diag.summary())
+        level = "info"
+        if wifi_failures > 0:
+            text += " after {} failed tries; last: {}".format(wifi_failures, wifi_failure_text)
+            level = "warn"
+        saved = wifi_diag.take_saved()
+        if saved is not None:
+            text += "\n" + saved
+            level = "warn"
+        log(text)
+        if wifi_first_join or level != "info":
+            import network_sync
+            network_sync.post_log(text, level)
+    except Exception as ex:
+        log_exception(ex, "Wi-Fi report failed")
+    wifi_failures = 0
+    wifi_failure_text = None
+    wifi_first_join = False
+    if no_wifi_screen:
+        _restore_display()
+
+
+# Three lines on the aux screen, e.g. "No WiFi 3" / "best -71" / "reset 7m".
+def _show_no_wifi():
+    global no_wifi_screen
+
+    try:
+        import wifi_diag
+        _make_aux_group()
+        seen = wifi_diag.last_seen
+        reset_m = max(0, int(NETWORK_STALL_RELOAD_S - (time.monotonic() - last_network_success_monotonic)) // 60)
+        lines = (("No WiFi {}".format(wifi_failures), 0xFF0000),
+                 ("best {}".format(seen[0][0]) if seen else "not seen", 0xCC4000),
+                 ("reset {}m".format(reset_m), 0x0000FF))
+        for label, (text, rgb) in zip(aux_labels, lines):
+            label.color = util.fix_color(rgb)
+            label.text = text
+        display.root_group = disp_grp_aux
+        no_wifi_screen = True
+    except Exception as ex:
+        log_exception(ex, "no-WiFi screen failed")
+
+
+def _restore_display():
+    global display_mode, no_wifi_screen
+
+    no_wifi_screen = False
+    mode = display_mode
+    display_mode = None
+    set_mode(mode)
+
 
 # Initializes the clock display with all of the areas for different times.
 def init_disp_clock():
@@ -463,11 +561,17 @@ def init_disp_clock():
 
 
 def init_disp_aux():
+    init_disp_nitelite()
+    init_disp_net()
+    _make_aux_group()
+
+
+# Just the three labels - no ensure_connected() via init_disp_net(), so the
+# no-WiFi screen can use it from inside a failed connect.
+def _make_aux_group():
     global aux_labels
     global disp_grp_aux
 
-    init_disp_nitelite()
-    init_disp_net()
     if disp_grp_aux == None:
         disp_grp_aux = displayio.Group()
 
@@ -658,6 +762,11 @@ def note_network_failure(is_memory_error=False):
 
     if time.monotonic() - last_network_success_monotonic > NETWORK_STALL_RELOAD_S:
         log("No successful network activity in over {} minutes. Resetting to recover.".format(NETWORK_STALL_RELOAD_S // 60))
+        try:
+            import wifi_diag
+            wifi_diag.save_for_reset(wifi_failure_text or "Wi-Fi up but every request failed")
+        except Exception as ex:
+            log_exception(ex, "saving Wi-Fi diagnostics failed")
         time.sleep(0.5)
         microcontroller.reset()  # real hardware reset, not supervisor.reload()
 

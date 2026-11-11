@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: 2023 Dean A Yeazel
+#
+# SPDX-License-Identifier: MIT
+
+# Wi-Fi diagnostics: what the board could see when it couldn't connect, and
+# which access point it joined when it did. Kept out of big_board_app.py (whose
+# compile cost is already ~25 KB) and imported only around a connect attempt.
+#
+# A board that never gets online (e.g. the attic clock on the third floor)
+# resets every NETWORK_STALL_RELOAD_S, losing RAM - so the latest failure is
+# also saved in NVM and sent to the device log after the next good connect.
+
+import microcontroller
+
+# NVM bytes 16.. (code.py uses 0-1): magic, reset count, length, text.
+_NVM_START = 16
+_NVM_MAGIC = 0xD1
+_NVM_TEXT_MAX = 200
+
+# The last scan's results for our network, strongest first:
+# [(rssi, channel, bssid_tail)], plus how many other networks were seen.
+last_seen = []
+last_others = 0
+
+
+def _tail(bssid):
+    return ":".join("{:02x}".format(b) for b in bytes(bssid)[-3:])
+
+
+# Scans and keeps what it found of `ssid` in last_seen/last_others. Returns a
+# one-line summary, e.g. "seen: -60 ch6 b4:29:00, -65 ch1 0c:c7:88; 12 other".
+def scan(esp, ssid):
+    global last_seen, last_others
+    seen = []
+    others = 0
+    for net in esp.scan_networks():
+        if bytes(net["ssid"]).decode("utf-8", "replace") == ssid:
+            seen.append((net["rssi"], net.get("channel", 0), _tail(net["bssid"])))
+        else:
+            others += 1
+    seen.sort(reverse=True)
+    last_seen = seen
+    last_others = others
+    return summary()
+
+
+def summary():
+    if not last_seen:
+        return "network not seen; {} other".format(last_others)
+    return "seen: {}; {} other".format(
+        ", ".join("{} ch{} {}".format(*ap) for ap in last_seen[:4]), last_others)
+
+
+# Which access point the board joined, e.g. "joined b4:29:00 ch6 at -60 dBm".
+def joined(esp):
+    tail = _tail(esp.bssid)
+    channel = "?"
+    for rssi, ch, t in last_seen:
+        if t == tail:
+            channel = ch
+    return "joined {} ch{} at {} dBm".format(tail, channel, esp.rssi)
+
+
+def _nvm():
+    nvm = microcontroller.nvm
+    if nvm is None or len(nvm) < _NVM_START + 3 + _NVM_TEXT_MAX:
+        return None
+    return nvm
+
+
+# Called just before a stall reset: keeps the reset count and the latest failure.
+def save_for_reset(text):
+    nvm = _nvm()
+    if nvm is None:
+        return
+    resets = nvm[_NVM_START + 1] if nvm[_NVM_START] == _NVM_MAGIC else 0
+    data = text.encode("utf-8")[:_NVM_TEXT_MAX]
+    nvm[_NVM_START:_NVM_START + 3 + len(data)] = bytes((_NVM_MAGIC, min(resets + 1, 255), len(data))) + data
+
+
+# Returns (and clears) what save_for_reset() kept, or None.
+def take_saved():
+    nvm = _nvm()
+    if nvm is None or nvm[_NVM_START] != _NVM_MAGIC:
+        return None
+    resets = nvm[_NVM_START + 1]
+    n = nvm[_NVM_START + 2]
+    text = bytes(nvm[_NVM_START + 3:_NVM_START + 3 + n]).decode("utf-8", "replace")
+    nvm[_NVM_START] = 0
+    return "{} reset(s) with no network before this boot; last: {}".format(resets, text)
