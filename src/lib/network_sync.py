@@ -397,7 +397,7 @@ def update_rtc():
             # Latency diagnostic only; not used in the drift estimate.
             lag = m1 - m0
 
-            app.apply_synced_time(utc_s)
+            summary = app.apply_synced_time(utc_s)
             app.set_next_rtc()
 
             if len(app.zone_info) > 0:
@@ -407,6 +407,7 @@ def update_rtc():
 
             result = True
             app.note_network_success()
+            app.post_time_check("hourly", summary, lag)
 
         except ValueError as ex:
             app.log_exception(ex, "ValueError occurred updating RTC")

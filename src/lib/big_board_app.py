@@ -126,8 +126,12 @@ secrets = None
 # drift_ppm always starts at 0 each boot now - see BOOT_DRIFT_CHECK_OFFSETS_S.
 drift_ppm = 0.0
 drift_baseline_set = False
-last_sync_utc_s = 0.0
-last_sync_monotonic = 0.0
+# Whole seconds and integer nanoseconds, never floats: CircuitPython's floats
+# have a 22-bit mantissa, so an epoch time (~1.8e9) as a float is only good to
+# about 512 s, and time.monotonic() loses precision the longer the board runs
+# (about a second after a month). See nudge_rtc_for_drift().
+last_sync_utc_s = 0
+last_sync_ns = 0
 next_rtc_nudge_monotonic = 0.0
 # Last successful network op - see NETWORK_STALL_RELOAD_S.
 last_network_success_monotonic = 0.0
@@ -659,30 +663,39 @@ def note_network_failure(is_memory_error=False):
 
 
 # Applies an authoritative UTC time to the RTC and updates the drift estimate
-# used by nudge_rtc_for_drift() to stay close between syncs.
+# used by nudge_rtc_for_drift() to stay close between syncs. Returns a one-line
+# summary of the check (how far off the clock was, the drift before and after)
+# for the device log - see post_time_check().
 #
-# drift_reference, if given, is an (ref_utc_s, ref_monotonic) tuple to compare
-# against instead of the normal last_sync_utc_s/last_sync_monotonic chaining -
-# used by _run_boot_drift_check() so each post-boot check's drift estimate is
-# computed against the very first post-boot sample (a window that only grows,
-# and so only gets less noisy) rather than the immediately-preceding sample.
+# drift_reference, if given, is an (ref_utc_s, ref_ns) tuple to compare against
+# instead of the normal last_sync_utc_s/last_sync_ns chaining - used by
+# _run_boot_drift_check() so each post-boot check's drift estimate is computed
+# against the very first post-boot sample (a window that only grows, and so
+# only gets less noisy) rather than the immediately-preceding sample.
 def apply_synced_time(utc_s, drift_reference=None):
     global drift_ppm
     global drift_baseline_set
     global last_sync_utc_s
-    global last_sync_monotonic
+    global last_sync_ns
     global next_rtc_nudge_monotonic
 
-    now_monotonic = time.monotonic()
+    utc_s = int(utc_s)
+    now_ns = time.monotonic_ns()
+    # Positive: the clock was behind. Whole seconds (the RTC's resolution).
+    error_s = utc_s - time.mktime(time.localtime())
+    old_ppm = drift_ppm
+    since_s = None
 
     if drift_baseline_set:
         if drift_reference is not None:
-            ref_utc_s, ref_monotonic = drift_reference
+            ref_utc_s, ref_ns = drift_reference
         else:
-            ref_utc_s, ref_monotonic = last_sync_utc_s, last_sync_monotonic
+            ref_utc_s, ref_ns = last_sync_utc_s, last_sync_ns
 
-        device_elapsed_s = now_monotonic - ref_monotonic
+        # Differences of ints first, so only small numbers become floats.
+        device_elapsed_s = (now_ns - ref_ns) / 1e9
         actual_elapsed_s = utc_s - ref_utc_s
+        since_s = (now_ns - last_sync_ns) // 1000000000
         if (actual_elapsed_s > MIN_DRIFT_INTERVAL_S) and (device_elapsed_s > 1.0):
             drift_ppm = (actual_elapsed_s - device_elapsed_s) / device_elapsed_s * 1e6
             log("drift: {ppm:.2f} ppm ({secs:.2f}s over {elapsed:.0f}s)".format(
@@ -692,9 +705,27 @@ def apply_synced_time(utc_s, drift_reference=None):
     r.datetime = time.localtime(utc_s)
 
     last_sync_utc_s = utc_s
-    last_sync_monotonic = now_monotonic
+    last_sync_ns = now_ns
     drift_baseline_set = True
-    next_rtc_nudge_monotonic = now_monotonic + RTC_NUDGE_INTERVAL_S
+    next_rtc_nudge_monotonic = time.monotonic() + RTC_NUDGE_INTERVAL_S
+
+    return "clock was {} s {}{}; drift {:.2f} -> {:.2f} ppm".format(
+        abs(error_s), "behind" if error_s >= 0 else "ahead",
+        "" if since_s is None else " after {} s since the last sync".format(since_s),
+        old_ppm, drift_ppm)
+
+
+# Sends a time check's summary (from apply_synced_time()) to device-api's
+# device log at level info. Never raises, and a failed post is just dropped:
+# the next check sends its own.
+def post_time_check(kind, summary, lag_s):
+    gc.collect()
+    try:
+        import network_sync
+        network_sync.post_log("Time check ({}): {}; NTP took {:.2f} s; uptime {} min".format(
+            kind, summary, lag_s, int(time.monotonic() - boot_monotonic) // 60), "info")
+    except Exception as ex:
+        log_exception(ex, "posting the time check to device-api failed")
 
 
 # Runs one of the post-boot drift-priming checks (see BOOT_DRIFT_CHECK_OFFSETS_S).
@@ -713,7 +744,9 @@ def _run_boot_drift_check():
 
     import network_sync as ns
     try:
+        m0 = time.monotonic()
         utc_s = ns.sync_time_via_ntp()
+        lag_s = time.monotonic() - m0
     except Exception as ex:
         log_exception(ex, "boot drift check failed")
         note_network_failure(isinstance(ex, MemoryError))
@@ -721,13 +754,14 @@ def _run_boot_drift_check():
         return
 
     log("boot drift check {}/{}".format(boot_drift_check_idx + 1, len(BOOT_DRIFT_CHECK_OFFSETS_S)))
-    apply_synced_time(utc_s, drift_reference=boot_drift_reference)
+    summary = apply_synced_time(utc_s, drift_reference=boot_drift_reference)
     note_network_success()
 
     if boot_drift_reference is None:
-        boot_drift_reference = (utc_s, last_sync_monotonic)
+        boot_drift_reference = (last_sync_utc_s, last_sync_ns)
 
     boot_drift_check_idx += 1
+    post_time_check("boot {}/{}".format(boot_drift_check_idx, len(BOOT_DRIFT_CHECK_OFFSETS_S)), summary, lag_s)
 
 
 # Nudges the RTC using the learned drift rate. Self-throttled, safe every loop iteration.
@@ -741,11 +775,15 @@ def nudge_rtc_for_drift():
     if now_monotonic < next_rtc_nudge_monotonic:
         return
 
-    device_elapsed_s = now_monotonic - last_sync_monotonic
-    estimated_utc_s = last_sync_utc_s + device_elapsed_s * (1.0 + drift_ppm / 1e6)
+    # Integer epoch seconds plus a float only for the small elapsed part:
+    # `last_sync_utc_s + elapsed * (1 + ppm/1e6)` as one float expression was
+    # rounded to a multiple of 512 s, which set the clock minutes off.
+    elapsed_ns = time.monotonic_ns() - last_sync_ns
+    elapsed_ns += int(elapsed_ns * drift_ppm / 1e6)
+    estimated_utc_s = last_sync_utc_s + (elapsed_ns + 500000000) // 1000000000
 
     r = rtc.RTC()
-    r.datetime = time.localtime(round(estimated_utc_s))
+    r.datetime = time.localtime(estimated_utc_s)
 
     next_rtc_nudge_monotonic = now_monotonic + RTC_NUDGE_INTERVAL_S
 
