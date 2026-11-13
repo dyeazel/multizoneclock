@@ -88,3 +88,15 @@ def take_saved():
     text = bytes(nvm[_NVM_START + 3:_NVM_START + 3 + n]).decode("utf-8", "replace")
     nvm[_NVM_START] = 0
     return "{} reset(s) with no network before this boot; last: {}".format(resets, text)
+
+
+# What safemode.py recorded (bytes 224..: magic, in a row, total, length,
+# reason), as a line for the device log, or None. Clears it.
+def take_safe_mode():
+    nvm = microcontroller.nvm
+    if nvm is None or len(nvm) < 256 or nvm[224] != 0xB7:
+        return None
+    total = nvm[226]
+    reason = bytes(nvm[228:228 + nvm[227]]).decode("utf-8", "replace")
+    nvm[224] = 0
+    return "restarted from safe mode {} time(s) since the last report; last reason: {}".format(total, reason)

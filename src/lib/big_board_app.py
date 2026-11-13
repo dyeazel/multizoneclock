@@ -436,10 +436,10 @@ def _wifi_joined():
         if wifi_failures > 0:
             text += " after {} failed tries; last: {}".format(wifi_failures, wifi_failure_text)
             level = "warn"
-        saved = wifi_diag.take_saved()
-        if saved is not None:
-            text += "\n" + saved
-            level = "warn"
+        for saved in (wifi_diag.take_saved(), wifi_diag.take_safe_mode()):
+            if saved is not None:
+                text += "\n" + saved
+                level = "warn"
         log(text)
         if wifi_first_join or level != "info":
             import network_sync

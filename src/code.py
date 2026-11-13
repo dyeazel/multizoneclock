@@ -108,6 +108,11 @@ except MemoryError as ex:
 gc.collect()
 log("display init OK, free mem: {} bytes".format(gc.mem_free()))
 
+# Got this far, so safemode.py's restarts worked: clear its in-a-row count
+# (bytes 224-225), keeping the total for the device log (wifi_diag.py).
+if _nvm_ok and len(microcontroller.nvm) > 225 and microcontroller.nvm[224] == 0xB7 and microcontroller.nvm[225]:
+    microcontroller.nvm[225] = 0
+
 # Deferred so its (much larger) compile cost lands after the critical allocation above.
 # run() normally never returns. If anything escapes it (or the import itself runs
 # out of memory), restart instead of leaving a frozen clock. Exception (not
