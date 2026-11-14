@@ -688,6 +688,27 @@ def log_last_error():
             log_exception(ex, "posting the error to device-api failed, will retry")
 
 
+# displayio sometimes leaves part of a changed label undrawn, and the panel keeps
+# showing it until that area changes again (seen on the kitchen clock: the hour
+# went 4 -> 5 and the 5 kept the 4's blank top-left corner for the whole hour).
+# Setting root_group marks the whole screen dirty, so swapping to an empty group
+# and back makes the next refresh redraw everything. Called once a minute.
+_blank_group = None
+
+def full_redraw():
+    global _blank_group
+    group = display.root_group
+    if group is None:
+        return
+    if _blank_group is None:
+        _blank_group = displayio.Group()
+    # Keep a background refresh from showing the empty group in between.
+    display.auto_refresh = False
+    display.root_group = _blank_group
+    display.root_group = group
+    display.auto_refresh = True
+
+
 # Updates the display
 def update_display():
     global next_disp_update
@@ -1086,6 +1107,8 @@ def run(hardware_, uart_):
     init_disp_clock()
     init_disp_nitelite()
 
+    last_full_redraw_minute = -1
+
     while True:
         # Self-throttled to RTC_NUDGE_INTERVAL_S internally.
         nudge_rtc_for_drift()
@@ -1201,6 +1224,11 @@ def run(hardware_, uart_):
             clock_lines[1].zone_label.color = color[COLOR_Blue]
 
             update_display()
+
+        minute = time.localtime()[4]
+        if minute != last_full_redraw_minute:
+            last_full_redraw_minute = minute
+            full_redraw()
 
         # Short nap to save power
         time.sleep(0.1)
