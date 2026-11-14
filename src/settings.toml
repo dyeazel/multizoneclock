@@ -1,1 +1,1 @@
-CIRCUITPY_PYSTACK_SIZE = 8192
+# CIRCUITPY_PYSTACK_SIZE = 8192  # off: on CircuitPython 8.2.7 this stopped the board booting
