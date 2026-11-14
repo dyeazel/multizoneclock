@@ -23,8 +23,19 @@ last_seen = []
 last_others = 0
 
 
-def _tail(bssid):
-    return ":".join("{:02x}".format(b) for b in bytes(bssid)[-3:])
+# NINA 1.x reports BSSIDs byte-reversed (seen on the kitchen clock, 1.7.7,
+# against the same access points the attic clock's 3.3.0 lists).
+_reversed = None
+
+
+def _tail(bssid, esp):
+    global _reversed
+    if _reversed is None:
+        _reversed = bytes(esp.firmware_version).startswith(b"1.")
+    b = bytes(bssid)
+    # The last three bytes of the MAC (CircuitPython has no [::-1] slices).
+    tail = (b[2], b[1], b[0]) if _reversed else (b[3], b[4], b[5])
+    return ":".join("{:02x}".format(x) for x in tail)
 
 
 # Scans and keeps what it found of `ssid` in last_seen/last_others. Returns a
@@ -35,7 +46,7 @@ def scan(esp, ssid):
     others = 0
     for net in esp.scan_networks():
         if bytes(net["ssid"]).decode("utf-8", "replace") == ssid:
-            seen.append((net["rssi"], net.get("channel", 0), _tail(net["bssid"])))
+            seen.append((net["rssi"], net.get("channel", 0), _tail(net["bssid"], esp)))
         else:
             others += 1
     seen.sort(reverse=True)
@@ -53,7 +64,7 @@ def summary():
 
 # Which access point the board joined, e.g. "joined b4:29:00 ch6 at -60 dBm".
 def joined(esp):
-    tail = _tail(esp.bssid)
+    tail = _tail(esp.bssid, esp)
     channel = "?"
     for rssi, ch, t in last_seen:
         if t == tail:

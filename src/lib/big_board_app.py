@@ -370,6 +370,17 @@ def ensure_connected():
         # Need a connection to update the information.
         log("connecting")
         set_status("net")
+        if wifi_first_join:
+            # Scan once before the first connect, so the first join's report
+            # lists the access points in range. Not after joining: on NINA
+            # 1.7.7 (the kitchen clock) scanning while connected dropped the
+            # connection and left every socket failing ("Expected 01 but got 00").
+            try:
+                import wifi_diag
+                if not wifi_diag.last_seen:
+                    wifi_diag.scan(network._wifi.esp, secrets["ssid"])
+            except Exception as ex:
+                log_exception(ex, "Wi-Fi scan failed")
         try:
             gc.collect()
             network.connect(2)
@@ -426,12 +437,7 @@ def _wifi_joined():
 
     try:
         import wifi_diag
-        esp = network._wifi.esp
-        if not wifi_diag.last_seen:
-            # First join with no failed attempt before it: scan once, so the
-            # report shows the other access points in range too.
-            wifi_diag.scan(esp, secrets["ssid"])
-        text = "Wi-Fi {}; {}".format(wifi_diag.joined(esp), wifi_diag.summary())
+        text = "Wi-Fi {}; {}".format(wifi_diag.joined(network._wifi.esp), wifi_diag.summary())
         level = "info"
         if wifi_failures > 0:
             text += " after {} failed tries; last: {}".format(wifi_failures, wifi_failure_text)
