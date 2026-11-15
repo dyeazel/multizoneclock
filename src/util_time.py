@@ -76,15 +76,20 @@ def merge(datepart: time.struct_time, seconds: float) -> time.struct_time:
 
     return result
 
-# Converts a formatted time string like 14:35:27 to a time in seconds.
-def parse_time(value: str) -> float:
-    result = 0  
-
-    m = re.search("(\\d*):(\\d*):(\\d*)", value)
-    if m:
-        result = 60 * (60 * int(m.group(1)) + int(m.group(2))) + int(m.group(3))
-    else:
+# Converts a time of day like 14:35:27 or 14:35 to seconds since midnight.
+# Returns 0 (midnight) for anything else.
+def parse_time(value: str) -> int:
+    parts = value.strip().split(":")
+    if len(parts) not in (2, 3):
+        return 0
+    try:
         result = 0
+        for p in parts:
+            result = 60 * result + int(p)
+    except ValueError:
+        return 0
+    if len(parts) == 2:
+        result *= 60  # H:MM -> no seconds given
 
     return result
 

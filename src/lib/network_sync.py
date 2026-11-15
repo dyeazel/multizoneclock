@@ -220,8 +220,9 @@ def _get_config_impl():
             app.log("using locations.py")
             load_locations(locations)
             for key, attr in (('nite_lite_on', 'nite_lite_on_str'), ('nite_lite_off', 'nite_lite_off_str')):
-                if ':' in appconfig.get(key, ''):
-                    setattr(app, attr, appconfig[key])
+                value = appconfig.get(key, '')
+                if (':' in value) or (value in ('sunrise', 'sunset')):
+                    setattr(app, attr, value)
 
         # Try device-api again once its skip window is over, or hourly if this
         # board has no device-api settings.
@@ -261,10 +262,28 @@ def _apply_config(config, etag):
         set_nitelite(zones[0].utc_offset_sec)
 
 
+# value  A nite lite setting: local time of day ("H:MM:SS" or "H:MM"),
+#        "sunrise" or "sunset".
+# Returns seconds since local midnight. sunrise/sunset come from the primary
+# zone's next sunrise/sunset; set_nitelite() runs again each time that zone is
+# re-read (at each sunrise and sunset), so they follow the seasons.
+def _nitelite_s(value: str, utc_offset_s: int) -> int:
+    value = value.strip().lower()
+    if value in ('sunrise', 'sunset'):
+        zone = app.zone_info[0] if len(app.zone_info) > 0 else None
+        if (zone is None) or not zone.is_valid():
+            app.log("nitelite: no {} time yet, using 0:00".format(value))
+            return 0
+        utc_s = zone.sunrise_utc_s if value == 'sunrise' else zone.sunset_utc_s
+        # Integer math only - see the 22-bit float note in big_board_app.py.
+        return (int(utc_s) + int(utc_offset_s)) % (24 * 60 * 60)
+    return util_time.parse_time(value)
+
+
 def set_nitelite(utc_offset_s: int):
     local_time = util_time.add_seconds(time.localtime(), utc_offset_s)
-    app.nite_lite_on_time = util_time.merge(local_time, util_time.parse_time(app.nite_lite_on_str) - utc_offset_s)
-    app.nite_lite_off_time = util_time.merge(local_time, util_time.parse_time(app.nite_lite_off_str) - utc_offset_s)
+    app.nite_lite_on_time = util_time.merge(local_time, _nitelite_s(app.nite_lite_on_str, utc_offset_s) - utc_offset_s)
+    app.nite_lite_off_time = util_time.merge(local_time, _nitelite_s(app.nite_lite_off_str, utc_offset_s) - utc_offset_s)
     on_local = util_time.add_seconds(app.nite_lite_on_time, utc_offset_s)
     off_local = util_time.add_seconds(app.nite_lite_off_time, utc_offset_s)
     app.log("nitelite {}..{}".format(util_time.hh_mm(on_local), util_time.hh_mm(off_local)))
@@ -293,6 +312,16 @@ def get_mode_change():
 
     if nite_lite_off_s < nite_lite_on_s:
         app.nite_lite_off_time = util_time.add_seconds(app.nite_lite_off_time, 24 * 60 * 60)
+        nite_lite_off_s = time.mktime(app.nite_lite_off_time)
+
+    if now_utc_s < nite_lite_off_s - 24 * 60 * 60:
+        # The period crosses midnight and set_nitelite() built it from today's
+        # date after midnight (a reboot, or a zone/config re-read): we're still
+        # in the period that started yesterday, so use that one. Without this
+        # the clock lit up at e.g. 02:00 and stayed lit until "on" that night.
+        app.nite_lite_on_time = util_time.add_seconds(app.nite_lite_on_time, -24 * 60 * 60)
+        app.nite_lite_off_time = util_time.add_seconds(app.nite_lite_off_time, -24 * 60 * 60)
+        nite_lite_on_s = time.mktime(app.nite_lite_on_time)
         nite_lite_off_s = time.mktime(app.nite_lite_off_time)
 
     if len(app.zone_info) > 0:
