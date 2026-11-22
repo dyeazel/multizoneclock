@@ -24,6 +24,9 @@ from mode_change import ModeChange
 import util
 import util_button
 import util_time
+# The board-specific part (see README.md): copied to the drive as hardware.py by
+# deploy.sh. Already imported by code.py, so this costs nothing.
+import hardware as board_hw
 
 from appconfig import appconfig
 
@@ -100,6 +103,7 @@ clock_lines = []
 seconds_incr = 0
 seconds_rect = None
 warn_rect = None
+warn_step = 5  # pixels per minute for warn_rect (the layout sets it for bigger displays)
 zone_info: list[ZoneInfo] = []
 mode_change: ModeChange | None = None
 mode_change_temp: ModeChange | None = None
@@ -311,8 +315,7 @@ def set_mode(new_mode):
             for i in range(len(lines)):
                 log("{}: {}".format(i, lines[i].text))
 
-                aux_labels[i].color = lines[i].color
-                aux_labels[i].text = lines[i].text
+                _aux_show(i, lines[i].text, lines[i].color)
 
             # Clear any ones we don't use
             for i in range(len(lines), len(aux_labels)):
@@ -321,12 +324,24 @@ def set_mode(new_mode):
             display_mode = DISPLAY_CLOCK
             display.root_group = disp_grp_clock
 
+        board_hw.set_backlight(display_mode == DISPLAY_NITELITE)
+
         if mode_change_temp != None:
             if mode_change_temp.mode == display_mode:
                 # No need for the temporary change.
                 mode_change_temp.invalidate()
             elif display_mode == display_mode_preferred:
                 mode_change_temp.invalidate()
+
+
+# Shows one line of text on the aux (info) screen. A board with its own layout
+# (board_hw.LAYOUT) positions/scales it; otherwise just set the text.
+def _aux_show(i, text, color_value):
+    if board_hw.LAYOUT is not None:
+        board_hw.LAYOUT.aux_show(sys.modules[__name__], i, text, color_value)
+    else:
+        aux_labels[i].color = color_value
+        aux_labels[i].text = text
 
 
 def _reset_esp_co_processor():
@@ -471,10 +486,10 @@ def _show_no_wifi():
         lines = (("No WiFi {}".format(wifi_failures), 0xFF0000),
                  ("best {}".format(seen[0][0]) if seen else "not seen", 0xCC4000),
                  ("reset {}m".format(reset_m), 0x0000FF))
-        for label, (text, rgb) in zip(aux_labels, lines):
-            label.color = util.fix_color(rgb)
-            label.text = text
+        for i, (text, rgb) in enumerate(lines):
+            _aux_show(i, text, util.fix_color(rgb))
         display.root_group = disp_grp_aux
+        board_hw.set_backlight(False)  # visible even if the night-lite had the backlight off
         no_wifi_screen = True
     except Exception as ex:
         log_exception(ex, "no-WiFi screen failed")
@@ -499,6 +514,11 @@ def init_disp_clock():
     global seconds_incr
     global seconds_rect
     global warn_rect
+
+    if board_hw.LAYOUT is not None:
+        # The board brings its own layout (e.g. the PyPortal's, measured from the fonts).
+        board_hw.LAYOUT.init_disp_clock(sys.modules[__name__])
+        return
 
     if disp_grp_clock == None:
         from clock_widgets import ClockLine
@@ -577,6 +597,10 @@ def init_disp_aux():
 def _make_aux_group():
     global aux_labels
     global disp_grp_aux
+
+    if board_hw.LAYOUT is not None:
+        board_hw.LAYOUT.make_aux_group(sys.modules[__name__])
+        return
 
     if disp_grp_aux == None:
         disp_grp_aux = displayio.Group()
@@ -997,7 +1021,7 @@ def update_time(*, zone=None, clock_lines_index=0, show_colon=False):
     # This is a red rectangle that shows within five minutes of the hour.
     global warn_rect
     if now[4] >= appconfig["warn_minutes"]:
-        warn_rect.x = display.width - (60 - now[4]) * 5
+        warn_rect.x = display.width - (60 - now[4]) * warn_step
     else:
         # Shove it off the right of the display.
         warn_rect.x = display.width
@@ -1078,30 +1102,33 @@ def run(hardware_, uart_):
     aux_zones = appconfig["aux_zones"]
 
     # Fonts: https://learn.adafruit.com/custom-fonts-for-pyportal-circuitpython-display
-    if not DEBUG:
-        font = bitmap_font.load_font(appconfig["clock_font"])
-        fontHeight = appconfig["clock_font_height"]
-        if fontHeight == 0:
-            # Default to half of the display height.
-            fontHeight = display.height // 2 - 3
+    if board_hw.LAYOUT is not None:
+        # The board's layout module loads its own fonts (as module attributes of this one).
+        board_hw.LAYOUT.load_fonts(sys.modules[__name__])
     else:
-        font = terminalio.FONT
-        fontHeight = 8
+        if not DEBUG:
+            font = bitmap_font.load_font(appconfig["clock_font"])
+            fontHeight = appconfig["clock_font_height"]
+            if fontHeight == 0:
+                # Default to half of the display height.
+                fontHeight = display.height // 2 - 3
+        else:
+            font = terminalio.FONT
+            fontHeight = 8
 
-    if appconfig["label_font"] == "terminalio.FONT":
-        font2 = terminalio.FONT
-    else:
-        font2 = bitmap_font.load_font(appconfig["label_font"])
+        if appconfig["label_font"] == "terminalio.FONT":
+            font2 = terminalio.FONT
+        else:
+            font2 = bitmap_font.load_font(appconfig["label_font"])
 
-    font2Height = appconfig["label_font_height"]
+        font2Height = appconfig["label_font_height"]
 
-    log("font heights: {}, {}".format(fontHeight, font2Height))
+        log("font heights: {}, {}".format(fontHeight, font2Height))
     log("{} aux zones".format(aux_zones))
 
-    inputs = {
-        "up": util_button.Input("up", board.BUTTON_UP, button_up_short, None),
-        "dn": util_button.Input("dn", board.BUTTON_DOWN, button_dn_short, None)
-    }
+    # up = next display mode, dn = re-read the config: buttons on the Matrix Portal,
+    # touch zones on the PyPortal.
+    inputs = board_hw.make_inputs(button_up_short, button_dn_short)
 
     log(f"version '{sys.version}'")
     init_disp_clock()

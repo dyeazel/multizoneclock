@@ -372,9 +372,15 @@ def _get_ntp_socketpool():
         # name SocketPool" (seen on the attic clock: NTP never recovered).
         # Evict it so the next try is a clean import - see _get_http_client().
         try:
-            from adafruit_esp32spi_socketpool import SocketPool
+            try:
+                # CircuitPython 8.x: a top-level module in /lib.
+                from adafruit_esp32spi_socketpool import SocketPool
+            except ImportError:
+                # CircuitPython 9.x (PyPortal): part of the adafruit_esp32spi package.
+                from adafruit_esp32spi.adafruit_esp32spi_socketpool import SocketPool
         except (MemoryError, ImportError):
             sys.modules.pop("adafruit_esp32spi_socketpool", None)
+            sys.modules.pop("adafruit_esp32spi.adafruit_esp32spi_socketpool", None)
             raise
         # Reuses network's already-connected ESP32 interface (one SPI bus only).
         _ntp_socketpool = SocketPool(app.network._wifi.esp)

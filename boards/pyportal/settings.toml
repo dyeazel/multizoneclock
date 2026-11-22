@@ -1,0 +1,5 @@
+# Deeper Python stack: the esp32spi -> socketpool -> http_client call chain used by the
+# upstream time-zone fallback overflows the default ("pystack exhausted").
+# On the Matrix Portal M4 on CircuitPython 8.2.7 this value stopped the board booting
+# (too little RAM); the PyPortal has ~64 KB more, and boots fine with it.
+CIRCUITPY_PYSTACK_SIZE = 8192

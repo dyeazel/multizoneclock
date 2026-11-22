@@ -2,26 +2,19 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Stands in for adafruit_matrixportal's MatrixPortal, keeping only what the
-# clock uses: the LED matrix display and the ESP32 WiFi co-processor.
+# PyPortal port of the Matrix Portal's portal_lite.py. Keeps only what the clock
+# uses: the display and the ESP32 WiFi co-processor, with no adafruit_pyportal /
+# adafruit_portalbase import (that pulls in a lot of heap the clock never uses).
 #
-# Measured on the attic clock (CircuitPython 8.0.3): importing MatrixPortal
-# alone took 61 KB of heap, because it pulls in adafruit_portalbase,
-# adafruit_io, adafruit_minimqtt, adafruit_requests and the WiFi manager,
-# none of which the clock uses. Building the display and the ESP32 connection
-# directly takes about 12 KB. That difference is what left the app only ~3 KB
-# to fetch its config with.
-#
-# The attribute names match what big_board_app.py/network_sync.py already
-# read from MatrixPortal: portal.display, portal.network.is_connected,
-# .ip_address, .connect(max_attempts) and ._wifi.esp. Errors go to device-api's
-# device log (network_sync.post_log()) instead of MatrixPortal's push_to_io().
+# The attribute names match what big_board_app.py/network_sync.py read:
+# portal.display, portal.network.is_connected, .ip_address, .connect(max_attempts)
+# and ._wifi.esp. The display is the PyPortal's built-in 320x240 TFT, which
+# CircuitPython sets up as board.DISPLAY before code.py starts.
 
 import board
 import busio
 import time
 from digitalio import DigitalInOut
-from adafruit_matrixportal.matrix import Matrix
 from adafruit_esp32spi import adafruit_esp32spi
 import neopixel
 
@@ -75,12 +68,54 @@ class Network:
 
 
 class Portal:
-    # Matches MatrixPortal's defaults: a 64x32 panel at bit depth 2.
-    def __init__(self, width=64, height=32, bit_depth=2):
-        self.display = Matrix(width=width, height=height, bit_depth=bit_depth).display
-
+    def __init__(self):
+        self.display = board.DISPLAY
+        # The status pixel is dim: it sits right behind the screen's bezel.
         status_pixel = neopixel.NeoPixel(board.NEOPIXEL, 1, brightness=0.2)
         spi = busio.SPI(board.SCK, board.MOSI, board.MISO)
         esp = adafruit_esp32spi.ESP_SPIcontrol(
             spi, DigitalInOut(board.ESP_CS), DigitalInOut(board.ESP_BUSY), DigitalInOut(board.ESP_RESET))
         self.network = Network(esp, status_pixel)
+
+
+# ---- The board interface the shared code (code.py, big_board_app.py) uses. ----
+# boards/matrixportal_m4/hardware.py provides the same names for the Matrix Portal.
+
+BOARD_ID = "pyportal"
+
+# The PyPortal's own layout, measured from the fonts (see layout.py): 320x240 instead of 64x32.
+import layout as LAYOUT
+
+
+# The PyPortal has no TX/RX pins, so log lines go to the USB serial console only.
+class _NoUART:
+    def write(self, data):
+        return len(data)
+
+
+def make_uart():
+    return _NoUART()
+
+
+# No UP/DOWN buttons: touch the upper half of the screen = up (next display mode),
+# the lower half = dn (re-read the config). See touch_buttons.py.
+def make_inputs(up_short, dn_short):
+    import util_button
+    import touch_buttons
+    return {
+        "up": util_button.Input("up", touch_buttons.TouchZone(True), up_short, None),
+        "dn": util_button.Input("dn", touch_buttons.TouchZone(False), dn_short, None)
+    }
+
+
+# The night-lite screen is "dark". On an LED matrix that's just unlit LEDs; a TFT's
+# black pixels still glow, so turn the backlight off too (touch to wake it).
+BACKLIGHT_ON = 1.0
+BACKLIGHT_NITELITE = 0.0
+
+
+def set_backlight(nitelite):
+    try:
+        board.DISPLAY.brightness = BACKLIGHT_NITELITE if nitelite else BACKLIGHT_ON
+    except Exception as ex:
+        print("backlight: {}".format(ex))

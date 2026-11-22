@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 # Big Board - bootstrap. Everything not needed to get the display up is deferred
-# to big_board_app.py, imported only after Portal() (portal_lite.py) succeeds - CircuitPython
+# to big_board_app.py, imported only after Portal() (hardware.py) succeeds - CircuitPython
 # compiles a whole module (every function's bytecode, even ones called later)
 # before executing any of it, so keeping this file small keeps that compile cost
 # off the critical path. See TROUBLESHOOTING.md in the repo root for the full
@@ -11,15 +11,16 @@
 
 import time
 import board
-import busio
 import gc
 import microcontroller
 import supervisor
 import sys
-from portal_lite import Portal
+# hardware.py is the board-specific part, copied to the drive by deploy.sh from
+# boards/<board>/ (see README.md): the display, the UART/touch/buttons, the layout.
+from hardware import Portal, make_uart, BOARD_ID
 import util_time
 
-uart = busio.UART(board.TX, board.RX, baudrate=115200)
+uart = make_uart()
 
 MAX_DISPLAY_INIT_FAILURES = 3
 
@@ -83,6 +84,10 @@ def set_display_init_failure_count(value):
 # contiguous framebuffer allocation, which intermittently throws MemoryError here.
 # Failure count is tracked in NVM (not RAM) so retry-then-reset has a real cap -
 # a RAM-only counter caused an actual infinite reset loop previously.
+if board.board_id != BOARD_ID:
+    # deploy.sh refuses this, but a drive can also be copied by hand.
+    log("WARNING: hardware.py is for {} but this is a {}".format(BOARD_ID, board.board_id))
+
 gc.collect()
 log("free mem before display init: {} bytes".format(gc.mem_free()))
 

@@ -23,9 +23,14 @@ class Input():
         self.pin = pin
         # Set up the pin
         if pin != 0:
-            self.key_pin = digitalio.DigitalInOut(pin)
-            self.key_pin.direction = digitalio.Direction.INPUT
-            self.key_pin.pull = digitalio.Pull.UP
+            if hasattr(pin, "value"):
+                # Already an input object (e.g. touch_buttons.TouchZone on the
+                # PyPortal): .value is False while pressed.
+                self.key_pin = pin
+            else:
+                self.key_pin = digitalio.DigitalInOut(pin)
+                self.key_pin.direction = digitalio.Direction.INPUT
+                self.key_pin.pull = digitalio.Pull.UP
 
 
     def __keydown(self):

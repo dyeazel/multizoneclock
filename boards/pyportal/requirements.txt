@@ -1,0 +1,9 @@
+# Libraries expected in /lib on the drive (CircuitPython 9.x bundle). adafruit_ntp is shipped in boards/pyportal/lib.
+adafruit_bitmap_font
+adafruit_display_shapes
+adafruit_display_text
+adafruit_esp32spi
+adafruit_pixelbuf
+adafruit_ticks
+adafruit_touchscreen
+neopixel

@@ -31,7 +31,10 @@ _reversed = None
 def _tail(bssid, esp):
     global _reversed
     if _reversed is None:
-        _reversed = bytes(esp.firmware_version).startswith(b"1.")
+        fw = esp.firmware_version  # bytes up to CircuitPython 8, str from 9
+        if not isinstance(fw, str):
+            fw = bytes(fw).decode("utf-8", "replace")
+        _reversed = fw.startswith("1.")
     b = bytes(bssid)
     # The last three bytes of the MAC (CircuitPython has no [::-1] slices).
     tail = (b[2], b[1], b[0]) if _reversed else (b[3], b[4], b[5])
@@ -40,13 +43,28 @@ def _tail(bssid, esp):
 
 # Scans and keeps what it found of `ssid` in last_seen/last_others. Returns a
 # one-line summary, e.g. "seen: -60 ch6 b4:29:00, -65 ch1 0c:c7:88; 12 other".
+#
+# esp32spi's scan_networks() returned dicts up to CircuitPython 8 and returns
+# Network objects (.ssid/.rssi/.channel/.bssid) from 9; _field() reads either.
+def _field(net, name, default=None):
+    try:
+        return net[name]
+    except TypeError:
+        return getattr(net, name, default)
+    except KeyError:
+        return default
+
+
 def scan(esp, ssid):
     global last_seen, last_others
     seen = []
     others = 0
     for net in esp.scan_networks():
-        if bytes(net["ssid"]).decode("utf-8", "replace") == ssid:
-            seen.append((net["rssi"], net.get("channel", 0), _tail(net["bssid"], esp)))
+        name = _field(net, "ssid")
+        if not isinstance(name, str):
+            name = bytes(name).decode("utf-8", "replace")
+        if name == ssid:
+            seen.append((_field(net, "rssi"), _field(net, "channel", 0) or 0, _tail(_field(net, "bssid"), esp)))
         else:
             others += 1
     seen.sort(reverse=True)
@@ -64,12 +82,16 @@ def summary():
 
 # Which access point the board joined, e.g. "joined b4:29:00 ch6 at -60 dBm".
 def joined(esp):
-    tail = _tail(esp.bssid, esp)
+    # esp32spi 9.x moved bssid/rssi onto esp.ap_info.
+    info = getattr(esp, "ap_info", None)
+    if info is None:
+        info = esp
+    tail = _tail(info.bssid, esp)
     channel = "?"
     for rssi, ch, t in last_seen:
         if t == tail:
             channel = ch
-    return "joined {} ch{} at {} dBm".format(tail, channel, esp.rssi)
+    return "joined {} ch{} at {} dBm".format(tail, channel, info.rssi)
 
 
 def _nvm():

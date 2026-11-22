@@ -1,0 +1,1 @@
+# Libraries expected in /lib on the drive (none: the Matrix overlay ships its complete CircuitPython 8.x set in boards/matrixportal_m4/lib).

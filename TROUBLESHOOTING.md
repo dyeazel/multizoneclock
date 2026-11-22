@@ -127,3 +127,20 @@ trying if it recurs: split large non-critical chunks of `code.py` into separatel
 imported modules so their compilation is deferred past the display-init
 checkpoint (the way the NTP libraries already are), or precompile `code.py` itself
 to `.mpy` if CircuitPython 8.0.3 supports a compiled top-level entry point.
+
+## PyPortal port (2026-11)
+
+The same code runs on the Adafruit PyPortal (CircuitPython 9.2.8) through `boards/pyportal/`. Things that bit:
+
+- **`'PyPortal' object has no attribute 'root_group'`** (stock `adafruit_pyportal` demos): the library in `/lib` was newer
+  than the `adafruit_portalbase` frozen into the firmware, and `.frozen` comes before `/lib` on `sys.path`. A newer
+  `adafruit_portalbase` has to go in the drive *root* to override it. The clock itself doesn't import either library.
+- **`pystack exhausted`** in the upstream time-zone fallback: the esp32spi -> socketpool -> http_client call chain is deep.
+  `CIRCUITPY_PYSTACK_SIZE = 8192` fixes it on the PyPortal (it stopped the Matrix booting on 8.2.7, so it is only in
+  the PyPortal's `settings.toml`).
+- **esp32spi 9.x API**: `scan_networks()` returns objects, not dicts; `bssid`/`rssi` moved to `esp.ap_info`;
+  `firmware_version` is a `str`; the NTP socket pool is `adafruit_esp32spi.adafruit_esp32spi_socketpool`.
+  `wifi_diag.py` and `network_sync.py` handle both generations.
+- **Digits touching the separator lines**: layout used hard-coded font heights from the 64x32 design. The PyPortal layout
+  (`boards/pyportal/layout.py`) measures the rendered digits (`ClockLine.width/height`) and shares leftover height as gaps.
+- **A TFT is never dark**: the night-lite screen turns the backlight off (`hardware.set_backlight`); touch to wake it.

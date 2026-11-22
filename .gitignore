@@ -126,3 +126,6 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Per-device secrets live on the drive; secrets.example.py is the tracked template.
+secrets.py
