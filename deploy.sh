@@ -47,11 +47,23 @@ if [ "${FOUND_CP%%.*}" != "$EXPECTED_CP_MAJOR" ]; then
   echo "         (.mpy libraries are not compatible across major versions.)" >&2
 fi
 
-# 2. Copy: shared code first, then the board's overlay on top.
-RS=(-rt --no-perms --no-owner --no-group --itemize-changes --exclude .DS_Store --exclude '._*' --exclude __pycache__ --exclude .vscode)
+# 2. Copy: shared code first, then the board's overlay on top. --checksum: copy only files whose
+# contents differ (FAT timestamps never match), so unchanged libraries aren't rewritten and the
+# board isn't auto-reloaded for them.
+RS=(-rtc --no-perms --no-owner --no-group --itemize-changes --exclude .DS_Store --exclude '._*' --exclude __pycache__ --exclude .vscode)
 [ -n "$DRY" ] && echo "(dry run: nothing will be written)"
 rsync $DRY "${RS[@]}" --exclude boot_out.txt --exclude secrets.py src/ "$VOLUME/"
-rsync $DRY "${RS[@]}" --exclude board.conf --exclude requirements.txt "boards/$BOARD/" "$VOLUME/"
+
+# Files that are per physical device (listed in board.conf as KEEP_IF_PRESENT, e.g. the Matrix's
+# appconfig.py: device_name, rbg, aux_zones differ per clock) are copied only if the drive has none.
+KEEP_ARGS=()
+for f in ${KEEP_IF_PRESENT:-}; do
+  if [ -f "$VOLUME/$f" ]; then
+    KEEP_ARGS+=(--exclude "/$f")
+    echo "keeping the drive's existing $f (per-device)"
+  fi
+done
+rsync $DRY "${RS[@]}" ${KEEP_ARGS[@]+"${KEEP_ARGS[@]}"} --exclude board.conf --exclude requirements.txt "boards/$BOARD/" "$VOLUME/"
 
 # 3. secrets.py is per device: create it from the example only if the drive has none.
 if [ ! -f "$VOLUME/secrets.py" ]; then
