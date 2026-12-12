@@ -7,6 +7,7 @@
 # this module's compile cost doesn't count against that critical allocation.
 
 import json
+import math
 import time
 from zone_info import ZoneInfo
 import board
@@ -45,6 +46,10 @@ DISPLAY_NET_INFO = 3
 
 # Guard against noisy drift estimates from syncs too close together.
 MIN_DRIFT_INTERVAL_S = 300
+# How often to move the night light dot, and how many pixels it moves per hour.
+NITELITE_DOT_INTERVAL_S = 10
+NITELITE_DOT_STEP = 4
+
 # How often to nudge the RTC toward the drift-corrected estimate between syncs.
 RTC_NUDGE_INTERVAL_S = 60
 
@@ -87,6 +92,8 @@ display_mode = DISPLAY_CLOCK
 display_mode_preferred = DISPLAY_CLOCK
 disp_grp_clock = None
 disp_grp_nitelite = None
+nitelite_dot = None
+next_nitelite_dot_monotonic = 0
 disp_grp_aux = None
 aux_labels = []
 next_config_read_utc_s = 0
@@ -301,6 +308,7 @@ def set_mode(new_mode):
         if display_mode == DISPLAY_CLOCK:
             display.root_group = disp_grp_clock
         elif display_mode == DISPLAY_NITELITE:
+            update_nitelite_dot()
             display.root_group = disp_grp_nitelite
         elif display_mode > DISPLAY_NITELITE:
             init_disp_aux()
@@ -643,6 +651,7 @@ def init_disp_nitelite():
     global nite_lite_off_time
     global aux_screen_lines
     global disp_grp_nitelite
+    global nitelite_dot
 
     if len(aux_screen_lines) < 1:
         from clock_widgets import AuxScreenLine
@@ -657,8 +666,36 @@ def init_disp_nitelite():
     if disp_grp_nitelite == None:
         disp_grp_nitelite = displayio.Group()
 
-        rect = Rect(display.width - 2, 0, 2, 2, fill=util.fix_color(0x0000FF))
-        disp_grp_nitelite.append(rect)
+        nitelite_dot = Rect(display.width - 2, 0, 2, 2, fill=util.fix_color(0x0000FF))
+        disp_grp_nitelite.append(nitelite_dot)
+
+
+# Moves the night light dot to show the time left until the night light ends.
+#   An hour or more: top row, one step from the right edge per whole hour left.
+#   The last hour: right column, falling from the top row to the bottom one. The
+#   row is logarithmic in the minutes left, so it falls faster toward the end.
+# Outside the night light period (screen shown with the button) it stays in the
+# top right corner.
+def update_nitelite_dot():
+    global next_nitelite_dot_monotonic
+    next_nitelite_dot_monotonic = time.monotonic() + NITELITE_DOT_INTERVAL_S
+
+    x = display.width - 2
+    y = 0
+    now_utc_s = time.mktime(time.localtime())
+    # Subtract as integers - epoch seconds don't fit a 22-bit float.
+    left_s = time.mktime(nite_lite_off_time) - now_utc_s
+    if now_utc_s >= time.mktime(nite_lite_on_time) and left_s >= 0:
+        if left_s >= 60 * 60:
+            x = max(0, x - NITELITE_DOT_STEP * (left_s // (60 * 60)))
+        else:
+            y = round((display.height - 2) * (1 - math.log(left_s / 60 + 1) / math.log(61)))
+
+    # Only touch the display when the dot really moves.
+    if nitelite_dot.x != x:
+        nitelite_dot.x = x
+    if nitelite_dot.y != y:
+        nitelite_dot.y = y
 
 
 # load_locations/get_config/_get_config_impl/set_nitelite/read_faces/read_urls/
@@ -1174,6 +1211,9 @@ def run(hardware_, uart_):
             ns.get_mode_change()
 
         util_button.check_buttons(inputs)
+
+        if (display_mode == DISPLAY_NITELITE) and (time.monotonic() >= next_nitelite_dot_monotonic):
+            update_nitelite_dot()
 
         if len(zone_info) > 0:
             utc_now_s = time.mktime(time.localtime())
